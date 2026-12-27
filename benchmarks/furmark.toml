@@ -11,6 +11,135 @@ run_cmd = "./furmark_runner"
 run_args = ["--demo", "furmark-vk", "--width", "1920", "--height", "1080", "--no-osi"]
 download_cmd = "wget --progress=bar:force:noscroll -c https://gpumagick.com/downloads/files/2025/fm2/FurMark_2.7.0.0_linux64.7z -O furmark.7z && ((command -v 7zz >/dev/null 2>&1 && 7zz x -y furmark.7z) || 7z x -y furmark.7z) && rm -f furmark.7z && if [ -s /app/lib/libGLU.so.1 ]; then cp -L /app/lib/libGLU.so.1 FurMark_linux64/dylibs/libGLU.so.1 2>/dev/null || true; elif [ -s \"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam-runtime/usr/lib/x86_64-linux-gnu/libGLU.so.1\" ]; then cp -L \"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam-runtime/usr/lib/x86_64-linux-gnu/libGLU.so.1\"* FurMark_linux64/dylibs/ 2>/dev/null || true; elif [ ! -s /usr/lib64/libGLU.so.1 ] && [ ! -s /usr/lib/x86_64-linux-gnu/libGLU.so.1 ] && command -v ar >/dev/null 2>&1; then wget -nv -q https://mirrors.edge.kernel.org/ubuntu/pool/main/libg/libglu/libglu1-mesa_9.0.2-1.1build1_amd64.deb -O glu.deb 2>/dev/null && ar p glu.deb data.tar.zst 2>/dev/null | tar --zstd -xf - ./usr/lib/x86_64-linux-gnu/libGLU.so.1.3.1 -O > FurMark_linux64/dylibs/libGLU.so.1.tmp 2>/dev/null && if [ -s FurMark_linux64/dylibs/libGLU.so.1.tmp ]; then mv -f FurMark_linux64/dylibs/libGLU.so.1.tmp FurMark_linux64/dylibs/libGLU.so.1; else rm -f FurMark_linux64/dylibs/libGLU.so.1.tmp; fi; rm -f glu.deb; fi && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR/FurMark_linux64\" || exit 1\\nexport LD_LIBRARY_PATH=\"$DIR/FurMark_linux64/dylibs:$DIR/FurMark_linux64:/app/lib:$LD_LIBRARY_PATH\"\\nexec ./furmark \"$@\"\\n' > furmark_runner && chmod +x furmark_runner"
 
+args_template = [
+    "--demo", "{demo}", "--width", "{resolution:w}", "--height", "{resolution:h}",
+    "{fullscreen}", "{vsync}", "{msaa}", "{gpu_index}",
+    "{vram_test}", "{artifact_scanner}", "{artifact_interval}", "{background}", "{fur_texture}", "{dxt5}",
+    "{no_gpu_monitoring}", "{extra}", "--no-osi",
+]
+
+[[options]]
+id = "demo"
+label = "Demo"
+kind = "hidden"
+default = "furmark-vk"
+args = ["{value}"]
+
+[[options]]
+id = "resolution"
+label = "Resolution"
+kind = "resolution"
+default = "1920x1080"
+choices = [{ value = "1280x720" }, { value = "1920x1080" }, { value = "2560x1440" }, { value = "3840x2160" }]
+
+[[options]]
+id = "fullscreen"
+label = "Fullscreen"
+kind = "toggle"
+default = "false"
+args = ["--fullscreen"]
+
+[[options]]
+id = "msaa"
+label = "Anti-aliasing (MSAA)"
+choices = [
+    { value = "", label = "Off" },
+    { value = "2", label = "2x" },
+    { value = "4", label = "4x" },
+    { value = "8", label = "8x" },
+]
+args = ["--msaa", "{value}"]
+
+[[options]]
+id = "vsync"
+label = "Vertical sync"
+help = "Limits the frame rate to the display and lowers the GPU load."
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "0", label = "Off" },
+    { value = "1", label = "On" },
+]
+args = ["--vsync", "{value}"]
+
+[[options]]
+id = "vram_test"
+label = "Video memory to fill"
+choices = [
+    { value = "", label = "Off" },
+    { value = "2", label = "2 GB" },
+    { value = "4", label = "4 GB" },
+    { value = "6", label = "6 GB" },
+    { value = "8", label = "8 GB" },
+    { value = "12", label = "12 GB" },
+    { value = "16", label = "16 GB" },
+    { value = "20", label = "20 GB" },
+    { value = "24", label = "24 GB" },
+]
+args = ["--furmark-vram-test-gb", "{value}"]
+
+[[options]]
+id = "artifact_scanner"
+label = "Artifact scanner"
+help = "Checks the rendered image for errors caused by an unstable GPU."
+kind = "toggle"
+default = "false"
+args = ["--artifact-scanner"]
+
+[[options]]
+id = "artifact_interval"
+label = "Artifact scan interval"
+kind = "number"
+min = 1
+max = 100000
+advanced = true
+when = { artifact_scanner = ["true"] }
+args = ["--artifact-scanner-interval", "{value}"]
+
+[[options]]
+id = "gpu_index"
+label = "GPU index"
+help = "Overrides automatic GPU selection on systems with several GPUs."
+kind = "number"
+min = 0
+max = 15
+advanced = true
+args = ["--gpu-index", "{value}"]
+
+[[options]]
+id = "background"
+label = "Background image"
+kind = "number"
+min = 0
+max = 3
+advanced = true
+args = ["--furmark-bkg-img-id", "{value}"]
+
+[[options]]
+id = "fur_texture"
+label = "Fur texture"
+kind = "number"
+min = 0
+max = 1
+advanced = true
+args = ["--furmark-fur-img-id", "{value}"]
+
+[[options]]
+id = "dxt5"
+label = "Compressed textures (DXT5)"
+kind = "toggle"
+default = "false"
+advanced = true
+when = { demo = ["furmark-gl"] }
+args = ["--furmark-dxt5"]
+
+[[options]]
+id = "no_gpu_monitoring"
+label = "Disable FurMark's GPU monitoring"
+kind = "toggle"
+default = "false"
+advanced = true
+args = ["--no-gpumon"]
+
 [[versions]]
 version = "vulkan"
 download_size = "~15 MB"
@@ -22,6 +151,7 @@ score_unit = "Points"
 
 [[versions]]
 version = "opengl"
+option_defaults = { demo = "furmark-gl" }
 download_size = "~15 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://gpumagick.com/downloads/files/2025/fm2/FurMark_2.7.0.0_linux64.7z -O furmark.7z && ((command -v 7zz >/dev/null 2>&1 && 7zz x -y furmark.7z) || 7z x -y furmark.7z) && rm -f furmark.7z && if [ -s /app/lib/libGLU.so.1 ]; then cp -L /app/lib/libGLU.so.1 FurMark_linux64/dylibs/libGLU.so.1 2>/dev/null || true; elif [ -s \"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam-runtime/usr/lib/x86_64-linux-gnu/libGLU.so.1\" ]; then cp -L \"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam-runtime/usr/lib/x86_64-linux-gnu/libGLU.so.1\"* FurMark_linux64/dylibs/ 2>/dev/null || true; elif [ ! -s /usr/lib64/libGLU.so.1 ] && [ ! -s /usr/lib/x86_64-linux-gnu/libGLU.so.1 ] && command -v ar >/dev/null 2>&1; then wget -nv -q https://mirrors.edge.kernel.org/ubuntu/pool/main/libg/libglu/libglu1-mesa_9.0.2-1.1build1_amd64.deb -O glu.deb 2>/dev/null && ar p glu.deb data.tar.zst 2>/dev/null | tar --zstd -xf - ./usr/lib/x86_64-linux-gnu/libGLU.so.1.3.1 -O > FurMark_linux64/dylibs/libGLU.so.1.tmp 2>/dev/null && if [ -s FurMark_linux64/dylibs/libGLU.so.1.tmp ]; then mv -f FurMark_linux64/dylibs/libGLU.so.1.tmp FurMark_linux64/dylibs/libGLU.so.1; else rm -f FurMark_linux64/dylibs/libGLU.so.1.tmp; fi; rm -f glu.deb; fi && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR/FurMark_linux64\" || exit 1\\nexport LD_LIBRARY_PATH=\"$DIR/FurMark_linux64/dylibs:$DIR/FurMark_linux64:/app/lib:$LD_LIBRARY_PATH\"\\nexec ./furmark \"$@\"\\n' > furmark_runner && chmod +x furmark_runner"
 run_cmd = "./furmark_runner"
@@ -31,6 +161,7 @@ score_unit = "Points"
 
 [[versions]]
 version = "knot_vk"
+option_defaults = { demo = "furmark-knot-vk" }
 download_size = "~15 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://gpumagick.com/downloads/files/2025/fm2/FurMark_2.7.0.0_linux64.7z -O furmark.7z && ((command -v 7zz >/dev/null 2>&1 && 7zz x -y furmark.7z) || 7z x -y furmark.7z) && rm -f furmark.7z && if [ -s /app/lib/libGLU.so.1 ]; then cp -L /app/lib/libGLU.so.1 FurMark_linux64/dylibs/libGLU.so.1 2>/dev/null || true; elif [ -s \"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam-runtime/usr/lib/x86_64-linux-gnu/libGLU.so.1\" ]; then cp -L \"$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/ubuntu12_32/steam-runtime/usr/lib/x86_64-linux-gnu/libGLU.so.1\"* FurMark_linux64/dylibs/ 2>/dev/null || true; elif [ ! -s /usr/lib64/libGLU.so.1 ] && [ ! -s /usr/lib/x86_64-linux-gnu/libGLU.so.1 ] && command -v ar >/dev/null 2>&1; then wget -nv -q https://mirrors.edge.kernel.org/ubuntu/pool/main/libg/libglu/libglu1-mesa_9.0.2-1.1build1_amd64.deb -O glu.deb 2>/dev/null && ar p glu.deb data.tar.zst 2>/dev/null | tar --zstd -xf - ./usr/lib/x86_64-linux-gnu/libGLU.so.1.3.1 -O > FurMark_linux64/dylibs/libGLU.so.1.tmp 2>/dev/null && if [ -s FurMark_linux64/dylibs/libGLU.so.1.tmp ]; then mv -f FurMark_linux64/dylibs/libGLU.so.1.tmp FurMark_linux64/dylibs/libGLU.so.1; else rm -f FurMark_linux64/dylibs/libGLU.so.1.tmp; fi; rm -f glu.deb; fi && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR/FurMark_linux64\" || exit 1\\nexport LD_LIBRARY_PATH=\"$DIR/FurMark_linux64/dylibs:$DIR/FurMark_linux64:/app/lib:$LD_LIBRARY_PATH\"\\nexec ./furmark \"$@\"\\n' > furmark_runner && chmod +x furmark_runner"
 run_cmd = "./furmark_runner"

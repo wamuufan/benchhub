@@ -10,6 +10,45 @@ score_regex = "Rendering took:.*?\\((\\d+)\\s+milliseconds\\)"
 score_unit = "ms (lower is better)"
 default_version = "1080p"
 
+args_template = ["-i", "{scene}", "-s", "{resolution}", "-r", "{rays}", "{threads}", "{extra}", "-o", "/dev/null"]
+
+[[options]]
+id = "scene"
+label = "Scene"
+default = "sphfract"
+choices = [
+    { value = "sphfract", label = "Sphere fractal (heavy)" },
+    { value = "scene", label = "Three spheres (light)" },
+]
+args = ["{value}"]
+
+[[options]]
+id = "resolution"
+label = "Resolution"
+kind = "resolution"
+default = "1920x1080"
+choices = [{ value = "1280x720" }, { value = "1920x1080" }, { value = "2560x1440" }, { value = "3840x2160" }, { value = "7680x4320" }]
+args = ["{value}"]
+
+[[options]]
+id = "rays"
+label = "Rays per pixel"
+help = "Render time grows in proportion to this value."
+kind = "number"
+default = "8"
+min = 1
+max = 1024
+args = ["{value}"]
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "C-Ray uses a single thread when this is empty."
+kind = "number"
+min = 1
+max = 1024
+args = ["-t", "{value}"]
+
 [[versions]]
 version = "1080p"
 download_size = "~10 KB"
@@ -21,6 +60,7 @@ score_unit = "ms (lower is better)"
 
 [[versions]]
 version = "4K"
+option_defaults = { resolution = "3840x2160", rays = "16" }
 download_size = "~10 KB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/jtsiomb/c-ray/releases/download/c-ray-1.1/c-ray-1.1.tar.gz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls --exclude='x86*' -xzf c-ray-1.1.tar.gz --strip-components=1 && rm -f c-ray-1.1.tar.gz && (if command -v gcc >/dev/null 2>&1; then gcc -O3 -pthread c-ray-mt.c -lm -o c-ray; elif [ -x /app/bin/c-ray ]; then cp -f /app/bin/c-ray ./c-ray && chmod +x ./c-ray; else exit 127; fi)"
 run_cmd = "./c-ray"
@@ -30,6 +70,7 @@ score_unit = "ms (lower is better)"
 
 [[versions]]
 version = "720p"
+option_defaults = { resolution = "1280x720" }
 download_size = "~10 KB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/jtsiomb/c-ray/releases/download/c-ray-1.1/c-ray-1.1.tar.gz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls --exclude='x86*' -xzf c-ray-1.1.tar.gz --strip-components=1 && rm -f c-ray-1.1.tar.gz && (if command -v gcc >/dev/null 2>&1; then gcc -O3 -pthread c-ray-mt.c -lm -o c-ray; elif [ -x /app/bin/c-ray ]; then cp -f /app/bin/c-ray ./c-ray && chmod +x ./c-ray; else exit 127; fi)"
 run_cmd = "./c-ray"

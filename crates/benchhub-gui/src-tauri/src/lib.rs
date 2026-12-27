@@ -40,6 +40,7 @@ pub fn run() {
             commands::get_catalog,
             commands::get_settings,
             commands::save_settings,
+            commands::set_benchmark_config,
             commands::get_history,
             commands::delete_history,
             commands::clear_history,

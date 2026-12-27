@@ -10,6 +10,228 @@ run_cmd = "./fio"
 run_args = ["--name=seq_read", "--size=512M", "--rw=read", "--bs=1M", "--direct=1", "--ioengine=sync", "--time_based", "--runtime=15", "--unlink=1", "--filename=benchhub_fio_testfile"]
 download_cmd = "([ -n \"$SNAP\" ] || [ -n \"$FLATPAK_ID\" ] || [ -f /.flatpak-info ]) && command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 || (command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 && cp $(command -v fio) ./fio && chmod +x fio) || (wget --progress=bar:force:noscroll -c https://github.com/axboe/fio/archive/refs/tags/fio-3.38.tar.gz -O fio-3.38.tar.gz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xzf fio-3.38.tar.gz && cd fio-fio-3.38 && ./configure --disable-gfapi --disable-numa --disable-pmem --disable-rados --disable-rbd --disable-rdma > /dev/null && make -j$(nproc) fio > /dev/null && cp fio ../fio && cd .. && rm -rf fio-fio-3.38 fio-3.38.tar.gz && chmod +x fio)"
 
+args_template = [
+    "--name={job_name}", "{size}", "{pattern}", "{read_share}", "{block_size}", "{direct}", "{engine}", "{queue_depth}",
+    "{jobs}", "--time_based", "{runtime}", "{ramp_time}", "{fsync}", "{fdatasync}", "{end_fsync}", "{distribution}",
+    "{no_random_map}", "{refill_buffers}", "{compressible}", "{use_threads}", "{directory}", "{extra}",
+    "--unlink=1", "--filename=benchhub_fio_testfile",
+]
+
+[[options]]
+id = "job_name"
+label = "Job name"
+kind = "hidden"
+default = "seq_read"
+
+[[options]]
+id = "directory"
+label = "Test directory"
+help = "Selects the drive to measure. Empty uses the benchmark's own folder; the test file is removed afterwards."
+kind = "directory"
+args = ["--directory={value}"]
+
+[[options]]
+id = "pattern"
+label = "Access pattern"
+default = "read"
+choices = [
+    { value = "read", label = "Sequential read" },
+    { value = "write", label = "Sequential write" },
+    { value = "rw", label = "Sequential mixed", args = ["--rw=rw", "--unified_rw_reporting=1"] },
+    { value = "randread", label = "Random read" },
+    { value = "randwrite", label = "Random write" },
+    { value = "randrw", label = "Random mixed", args = ["--rw=randrw", "--unified_rw_reporting=1"] },
+]
+args = ["--rw={value}"]
+
+[[options]]
+id = "read_share"
+label = "Share of reads"
+help = "The score of mixed runs is the combined bandwidth."
+kind = "number"
+unit = "%"
+default = "50"
+min = 1
+max = 99
+when = { pattern = ["rw", "randrw"] }
+args = ["--rwmixread={value}"]
+
+[[options]]
+id = "block_size"
+label = "Block size"
+default = "1M"
+choices = [
+    { value = "4k", label = "4 KB" },
+    { value = "8k", label = "8 KB" },
+    { value = "16k", label = "16 KB" },
+    { value = "32k", label = "32 KB" },
+    { value = "64k", label = "64 KB" },
+    { value = "128k", label = "128 KB" },
+    { value = "256k", label = "256 KB" },
+    { value = "512k", label = "512 KB" },
+    { value = "1M", label = "1 MB" },
+    { value = "2M", label = "2 MB" },
+    { value = "4M", label = "4 MB" },
+]
+args = ["--bs={value}"]
+
+[[options]]
+id = "size"
+label = "Test file size"
+kind = "number"
+unit = "MB"
+default = "512"
+min = 16
+max = 1048576
+args = ["--size={value}M"]
+
+[[options]]
+id = "runtime"
+label = "Run time"
+kind = "number"
+unit = "s"
+default = "15"
+min = 1
+max = 3600
+is_run_time = true
+args = ["--runtime={value}"]
+
+[[options]]
+id = "engine"
+label = "I/O engine"
+default = "sync"
+choices = [
+    { value = "sync", label = "sync (read/write)" },
+    { value = "psync", label = "psync (pread/pwrite)" },
+    { value = "pvsync2", label = "pvsync2 (preadv2/pwritev2)" },
+    { value = "io_uring" },
+    { value = "libaio" },
+    { value = "posixaio" },
+    { value = "mmap" },
+]
+args = ["--ioengine={value}"]
+
+[[options]]
+id = "queue_depth"
+label = "Queue depth"
+help = "Requests kept in flight by each job."
+kind = "number"
+default = "1"
+min = 1
+max = 1024
+when = { engine = ["io_uring", "libaio", "posixaio"] }
+args = ["--iodepth={value}"]
+
+[[options]]
+id = "jobs"
+label = "Parallel jobs"
+kind = "number"
+min = 1
+max = 128
+args = ["--numjobs={value}", "--group_reporting"]
+
+[[options]]
+id = "direct"
+label = "Bypass the page cache"
+help = "When disabled the result mostly reflects RAM speed."
+kind = "toggle"
+default = "true"
+args = ["--direct=1"]
+args_off = ["--direct=0"]
+
+[[options]]
+id = "ramp_time"
+label = "Warm-up time"
+help = "Time before measuring starts, so that caches settle."
+kind = "number"
+unit = "s"
+min = 1
+max = 600
+is_run_time = true
+advanced = true
+args = ["--ramp_time={value}"]
+
+[[options]]
+id = "fsync"
+label = "fsync every N writes"
+kind = "number"
+min = 1
+max = 1000000
+advanced = true
+when = { pattern = ["write", "rw", "randwrite", "randrw"] }
+args = ["--fsync={value}"]
+
+[[options]]
+id = "fdatasync"
+label = "fdatasync every N writes"
+kind = "number"
+min = 1
+max = 1000000
+advanced = true
+when = { pattern = ["write", "rw", "randwrite", "randrw"] }
+args = ["--fdatasync={value}"]
+
+[[options]]
+id = "end_fsync"
+label = "fsync at the end"
+kind = "toggle"
+default = "false"
+advanced = true
+when = { pattern = ["write", "rw", "randwrite", "randrw"] }
+args = ["--end_fsync=1"]
+
+[[options]]
+id = "distribution"
+label = "Random distribution"
+default = "random"
+advanced = true
+choices = [
+    { value = "random", label = "Uniform", args = [] },
+    { value = "zipf:1.2", label = "Zipf (hot spots)" },
+    { value = "pareto:0.2", label = "Pareto (hot spots)" },
+    { value = "normal:20", label = "Normal" },
+]
+when = { pattern = ["randread", "randwrite", "randrw"] }
+args = ["--random_distribution={value}"]
+
+[[options]]
+id = "no_random_map"
+label = "Allow repeated random blocks"
+kind = "toggle"
+default = "false"
+advanced = true
+when = { pattern = ["randread", "randwrite", "randrw"] }
+args = ["--norandommap=1"]
+
+[[options]]
+id = "refill_buffers"
+label = "New random data for every write"
+help = "Prevents drives from compressing or deduplicating the test data."
+kind = "toggle"
+default = "false"
+advanced = true
+when = { pattern = ["write", "rw", "randwrite", "randrw"] }
+args = ["--refill_buffers=1"]
+
+[[options]]
+id = "compressible"
+label = "Compressible share of the data"
+kind = "number"
+unit = "%"
+min = 0
+max = 100
+advanced = true
+when = { pattern = ["write", "rw", "randwrite", "randrw"] }
+args = ["--buffer_compress_percentage={value}"]
+
+[[options]]
+id = "use_threads"
+label = "Use threads instead of processes"
+kind = "toggle"
+default = "false"
+advanced = true
+args = ["--thread=1"]
+
 [[versions]]
 version = "Seq-Read"
 download_size = "~1.5 MB"
@@ -21,6 +243,7 @@ score_unit = "MB/s"
 
 [[versions]]
 version = "Seq-Write"
+option_defaults = { job_name = "seq_write", pattern = "write" }
 download_size = "~1.5 MB"
 download_cmd = "([ -n \"$SNAP\" ] || [ -n \"$FLATPAK_ID\" ] || [ -f /.flatpak-info ]) && command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 || (command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 && cp $(command -v fio) ./fio && chmod +x fio) || (wget --progress=bar:force:noscroll -c https://github.com/axboe/fio/archive/refs/tags/fio-3.38.tar.gz -O fio-3.38.tar.gz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xzf fio-3.38.tar.gz && cd fio-fio-3.38 && ./configure --disable-gfapi --disable-numa --disable-pmem --disable-rados --disable-rbd --disable-rdma > /dev/null && make -j$(nproc) fio > /dev/null && cp fio ../fio && cd .. && rm -rf fio-fio-3.38 fio-3.38.tar.gz && chmod +x fio)"
 run_cmd = "./fio"
@@ -30,6 +253,7 @@ score_unit = "MB/s"
 
 [[versions]]
 version = "Rand-Read-4K"
+option_defaults = { job_name = "rand_read_4k", pattern = "randread", block_size = "4k", size = "256" }
 download_size = "~1.5 MB"
 download_cmd = "([ -n \"$SNAP\" ] || [ -n \"$FLATPAK_ID\" ] || [ -f /.flatpak-info ]) && command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 || (command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 && cp $(command -v fio) ./fio && chmod +x fio) || (wget --progress=bar:force:noscroll -c https://github.com/axboe/fio/archive/refs/tags/fio-3.38.tar.gz -O fio-3.38.tar.gz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xzf fio-3.38.tar.gz && cd fio-fio-3.38 && ./configure --disable-gfapi --disable-numa --disable-pmem --disable-rados --disable-rbd --disable-rdma > /dev/null && make -j$(nproc) fio > /dev/null && cp fio ../fio && cd .. && rm -rf fio-fio-3.38 fio-3.38.tar.gz && chmod +x fio)"
 run_cmd = "./fio"
@@ -39,6 +263,7 @@ score_unit = "MB/s"
 
 [[versions]]
 version = "Rand-Write-4K"
+option_defaults = { job_name = "rand_write_4k", pattern = "randwrite", block_size = "4k", size = "256" }
 download_size = "~1.5 MB"
 download_cmd = "([ -n \"$SNAP\" ] || [ -n \"$FLATPAK_ID\" ] || [ -f /.flatpak-info ]) && command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 || (command -v fio >/dev/null 2>&1 && fio --version >/dev/null 2>&1 && cp $(command -v fio) ./fio && chmod +x fio) || (wget --progress=bar:force:noscroll -c https://github.com/axboe/fio/archive/refs/tags/fio-3.38.tar.gz -O fio-3.38.tar.gz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xzf fio-3.38.tar.gz && cd fio-fio-3.38 && ./configure --disable-gfapi --disable-numa --disable-pmem --disable-rados --disable-rbd --disable-rdma > /dev/null && make -j$(nproc) fio > /dev/null && cp fio ../fio && cd .. && rm -rf fio-fio-3.38 fio-3.38.tar.gz && chmod +x fio)"
 run_cmd = "./fio"

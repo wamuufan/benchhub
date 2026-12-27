@@ -10,6 +10,80 @@ run_cmd = "./7zz"
 run_args = ["b"]
 download_cmd = "([ -n \"$SNAP\" ] || [ -n \"$FLATPAK_ID\" ] || [ -f /.flatpak-info ]) && (command -v 7zz >/dev/null 2>&1 || command -v 7z >/dev/null 2>&1) || (wget --progress=bar:force:noscroll -c https://github.com/ip7z/7zip/releases/download/24.08/7z2408-linux-x64.tar.xz && tar --no-same-owner --no-same-permissions -xf 7z2408-linux-x64.tar.xz 7zz && rm -f 7z2408-linux-x64.tar.xz && chmod +x 7zz)"
 
+args_template = ["b", "{passes}", "{threads}", "{dictionary}", "{method}", "{level}", "{min_time}", "{large_pages}", "{extra}"]
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "Empty uses every CPU thread."
+kind = "number"
+min = 1
+max = 1024
+args = ["-mmt={value}"]
+
+[[options]]
+id = "dictionary"
+label = "Dictionary size"
+help = "Larger dictionaries need more RAM and stress the memory system."
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "20", label = "1 MB" },
+    { value = "22", label = "4 MB" },
+    { value = "23", label = "8 MB" },
+    { value = "24", label = "16 MB" },
+    { value = "25", label = "32 MB" },
+    { value = "26", label = "64 MB" },
+    { value = "27", label = "128 MB" },
+]
+args = ["-md={value}"]
+
+[[options]]
+id = "method"
+label = "Compression method"
+choices = [
+    { value = "", label = "LZMA (default)" },
+    { value = "LZMA2" },
+    { value = "BZip2" },
+]
+args = ["-mm={value}"]
+
+[[options]]
+id = "passes"
+label = "Passes"
+help = "Number of times the benchmark is repeated and averaged."
+kind = "number"
+min = 1
+max = 100
+args = ["{value}"]
+
+[[options]]
+id = "level"
+label = "Compression level"
+kind = "number"
+min = 1
+max = 9
+advanced = true
+args = ["-mx={value}"]
+
+[[options]]
+id = "min_time"
+label = "Minimum time per step"
+kind = "number"
+unit = "s"
+min = 1
+max = 60
+advanced = true
+args = ["-mtime={value}"]
+
+[[options]]
+id = "large_pages"
+label = "Large memory pages"
+help = "Only has an effect when huge pages are enabled on the system."
+kind = "toggle"
+default = "false"
+advanced = true
+args = ["-slp"]
+
 [[versions]]
 version = "24.08"
 download_size = "~1.9 MB"

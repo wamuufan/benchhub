@@ -4,9 +4,9 @@
 //! and daemon-proxied RPC operations + event listeners.
 
 use benchhub_types::{
-    AppSettings, BenchmarkProfile, DaemonNotification, DaemonStateSnapshot, GpuMode,
-    HistorySortOrder, QueueItem, RunComparisonDiff, RunOutcome, RunResult, SystemThemeInfo,
-    TelemetryData,
+    AppSettings, BenchmarkConfig, BenchmarkProfile, DaemonNotification, DaemonStateSnapshot,
+    GpuMode, HistorySortOrder, QueueItem, RunComparisonDiff, RunOutcome, RunResult,
+    SystemThemeInfo, TelemetryData,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use wasm_bindgen::prelude::*;
@@ -124,6 +124,19 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
     invoke_unit_with_args(
         "save_settings",
         &serde_json::json!({ "settings": settings }),
+    )
+    .await
+}
+
+/// Stores the settings of one benchmark version; an empty config restores the defaults.
+pub async fn set_benchmark_config(
+    id: &str,
+    version: &str,
+    config: &BenchmarkConfig,
+) -> Result<(), String> {
+    invoke_unit_with_args(
+        "set_benchmark_config",
+        &serde_json::json!({ "id": id, "version": version, "config": config }),
     )
     .await
 }
@@ -246,7 +259,6 @@ pub async fn run_benchmark(
     id: &str,
     version: &str,
     gpu_mode: GpuMode,
-    custom_args: Option<String>,
     duration_secs_override: Option<u64>,
 ) -> Result<RunOutcome, String> {
     invoke_with_args(
@@ -255,7 +267,6 @@ pub async fn run_benchmark(
             "id": id,
             "version": version,
             "gpuMode": gpu_mode,
-            "customArgs": custom_args,
             "durationSecsOverride": duration_secs_override,
         }),
     )

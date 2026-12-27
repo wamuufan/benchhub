@@ -19,11 +19,102 @@ run_args = [
     "-video_height", "1080",
     "-video_mode", "-1",
     "-project_name", "Superposition",
-    "-video_resizable", "1",
+    "-video_resizable", "0",
     "-console_command", "config_readonly 1 && world_load superposition/superposition",
     "-mode", "2",
     "-preset", "4"
 ]
+
+# A resizable window is shrunk by the desktop panel and title bar, which changes the render resolution.
+args_template = [
+    "-sound_app", "null",
+    "-system_script", "superposition/system_script.cpp",
+    "-data_path", "../",
+    "-engine_config", "../data/superposition/unigine.cfg",
+    "-video_width", "{resolution:w}",
+    "-video_height", "{resolution:h}",
+    "-video_mode", "-1",
+    "-project_name", "Superposition",
+    "-video_resizable", "0",
+    "{fullscreen}",
+    "-console_command", "config_readonly 1 && world_load superposition/superposition",
+    "-mode", "2",
+    "{preset}", "{shaders}", "{textures}", "{depth_of_field}", "{motion_blur}", "{extra}",
+]
+
+[[options]]
+id = "preset"
+label = "Preset"
+help = "Scores are only comparable within the same preset."
+default = "4"
+choices = [
+    { value = "1", label = "720p Low" },
+    { value = "2", label = "1080p Medium" },
+    { value = "3", label = "1080p High" },
+    { value = "4", label = "1080p Extreme" },
+    { value = "5", label = "4K Optimized" },
+    { value = "6", label = "8K Optimized" },
+    { value = "0", label = "Custom" },
+]
+args = ["-preset", "{value}"]
+
+[[options]]
+id = "resolution"
+label = "Resolution"
+help = "Use the Custom preset to combine a free resolution with the quality settings below."
+kind = "resolution"
+default = "1920x1080"
+choices = [{ value = "1280x720" }, { value = "1920x1080" }, { value = "2560x1440" }, { value = "3840x2160" }, { value = "7680x4320" }]
+
+[[options]]
+id = "shaders"
+label = "Shader quality"
+default = "2"
+choices = [
+    { value = "0", label = "Low" },
+    { value = "1", label = "Medium" },
+    { value = "2", label = "High" },
+    { value = "3", label = "Extreme" },
+]
+when = { preset = ["0"] }
+args = ["-shaders_quality", "{value}"]
+
+[[options]]
+id = "textures"
+label = "Texture quality"
+default = "2"
+choices = [
+    { value = "0", label = "Low" },
+    { value = "1", label = "Medium" },
+    { value = "2", label = "High" },
+]
+when = { preset = ["0"] }
+args = ["-textures_quality", "{value}"]
+
+[[options]]
+id = "depth_of_field"
+label = "Depth of field"
+kind = "toggle"
+default = "true"
+when = { preset = ["0"] }
+args = ["-dof", "1"]
+args_off = ["-dof", "0"]
+
+[[options]]
+id = "motion_blur"
+label = "Motion blur"
+kind = "toggle"
+default = "true"
+when = { preset = ["0"] }
+args = ["-motion_blur", "1"]
+args_off = ["-motion_blur", "0"]
+
+[[options]]
+id = "fullscreen"
+label = "Fullscreen"
+kind = "toggle"
+default = "false"
+args = ["-video_fullscreen", "1"]
 
 [[versions]]
 version = "Superposition"
@@ -43,7 +134,7 @@ run_args = [
     "-video_height", "1080",
     "-video_mode", "-1",
     "-project_name", "Superposition",
-    "-video_resizable", "1",
+    "-video_resizable", "0",
     "-console_command", "config_readonly 1 && world_load superposition/superposition",
     "-mode", "2",
     "-preset", "4"

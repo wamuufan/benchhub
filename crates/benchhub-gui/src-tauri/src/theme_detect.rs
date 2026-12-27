@@ -1,6 +1,40 @@
 //! Linux Desktop Environment Theme and Locale Detection.
 
 use benchhub_types::SystemThemeInfo;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long a theme read through helper processes is reused when no file reveals changes to it.
+const UNTRACKED_THEME_TTL: Duration = Duration::from_secs(10);
+
+/// Desktop configuration files (relative to `$HOME`) that change whenever the theme changes.
+const THEME_SOURCE_FILES: [&str; 6] = [
+    ".config/kdeglobals",
+    ".config/gtk-4.0/settings.ini",
+    ".config/gtk-3.0/settings.ini",
+    ".config/gtk-4.0/gtk.css",
+    ".config/gtk-3.0/gtk.css",
+    DCONF_DATABASE,
+];
+const DCONF_DATABASE: &str = ".config/dconf/user";
+const KDE_DESKTOP_NAME: &str = "KDE Plasma";
+
+type FileStamps = [Option<(SystemTime, u64)>; THEME_SOURCE_FILES.len()];
+
+struct CachedTheme {
+    stamps: FileStamps,
+    /// `None` when the theme is fully described by the stamped files.
+    expires_at: Option<Instant>,
+    info: SystemThemeInfo,
+}
+
+fn stamp_theme_sources(home: &str) -> FileStamps {
+    THEME_SOURCE_FILES.map(|relative| {
+        let meta = std::fs::metadata(Path::new(home).join(relative)).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    })
+}
 
 /// Detects the user's preferred desktop locale from POSIX environment variables.
 pub fn detect_system_locale() -> String {
@@ -162,7 +196,7 @@ fn detect_kde_theme(home: &str) -> Option<SystemThemeInfo> {
     };
 
     Some(SystemThemeInfo {
-        desktop_env: "KDE Plasma".to_string(),
+        desktop_env: KDE_DESKTOP_NAME.to_string(),
         theme_name: display_name,
         is_dark,
         accent_color: pal
@@ -266,7 +300,10 @@ fn detect_gtk_theme(home: &str) -> Option<SystemThemeInfo> {
                     let mut parts = rest.split_whitespace();
                     if let (Some(name), Some(val)) = (parts.next(), parts.next()) {
                         let color = val.trim_end_matches(';').trim();
-                        if color.is_empty() || color.starts_with('@') {
+                        // Only a complete literal is usable: references (`@name`) and expressions
+                        // such as `mix(@a, @b, 0.5)`, cut at the first space, are not valid CSS.
+                        let is_partial_expression = color.contains('(') && !color.ends_with(')');
+                        if color.is_empty() || color.contains('@') || is_partial_expression {
                             continue;
                         }
                         match name {
@@ -309,24 +346,51 @@ fn detect_gtk_theme(home: &str) -> Option<SystemThemeInfo> {
     })
 }
 
-/// Detects the current Linux desktop theme palette (KDE Plasma Breeze, GNOME/GTK, or XDG Portal fallback).
+/// Returns the current Linux desktop theme palette (KDE Plasma Breeze, GNOME/GTK, or XDG Portal).
+///
+/// The frontend polls this to follow live theme switches. Unchanged configuration files are
+/// answered from a cache, so polling costs a few `stat` calls instead of reparsing the palette or
+/// spawning `gsettings` / `gdbus` processes every time.
 pub fn detect_system_theme_info() -> SystemThemeInfo {
+    static CACHE: Mutex<Option<CachedTheme>> = Mutex::new(None);
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let stamps = stamp_theme_sources(&home);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cache.as_ref() {
+        let is_fresh = cached.expires_at.is_none_or(|at| Instant::now() < at);
+        if is_fresh && cached.stamps == stamps {
+            return cached.info.clone();
+        }
+    }
+
+    let info = read_system_theme_info(&home);
+    let is_file_backed = !info.is_fallback
+        && (info.desktop_env == KDE_DESKTOP_NAME || Path::new(&home).join(DCONF_DATABASE).exists());
+    *cache = Some(CachedTheme {
+        stamps,
+        expires_at: (!is_file_backed).then(|| Instant::now() + UNTRACKED_THEME_TTL),
+        info: info.clone(),
+    });
+    info
+}
+
+fn read_system_theme_info(home: &str) -> SystemThemeInfo {
     let desktop_raw = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_uppercase();
-    let home = std::env::var("HOME").unwrap_or_default();
 
     let is_kde = desktop_raw.contains("KDE")
         || desktop_raw.contains("PLASMA")
         || std::env::var("KDE_FULL_SESSION").is_ok();
 
     if is_kde {
-        if let Some(kde_info) = detect_kde_theme(&home) {
+        if let Some(kde_info) = detect_kde_theme(home) {
             return kde_info;
         }
     }
 
-    if let Some(gtk_info) = detect_gtk_theme(&home) {
+    if let Some(gtk_info) = detect_gtk_theme(home) {
         return gtk_info;
     }
 

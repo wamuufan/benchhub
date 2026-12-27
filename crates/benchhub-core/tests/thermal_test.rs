@@ -1,5 +1,7 @@
 use benchhub_core::config::AppSettings;
-use benchhub_core::thermal::{run_thermal_conditioning, ThermalConditioningMode};
+use benchhub_core::thermal::{
+    run_thermal_conditioning, run_thermal_conditioning_with_sensor, ThermalConditioningMode,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -113,10 +115,41 @@ async fn test_thermal_conditioning_cancellation() {
         let _ = tx_clone.send(true);
     });
 
-    let completed =
-        run_thermal_conditioning(&settings, &mut cancel_rx, |_log| {}, |_status| {}).await;
+    let completed = run_thermal_conditioning_with_sensor(
+        &settings,
+        &mut cancel_rx,
+        || Some(70.0),
+        |_log| {},
+        |_status| {},
+    )
+    .await;
 
     // Should return false because it was cancelled
     assert!(!completed);
     drop(cancel_tx);
+}
+
+#[tokio::test]
+async fn test_thermal_conditioning_is_skipped_without_cpu_sensor() {
+    for mode in ["cooldown", "warmup", "smart"] {
+        let settings = AppSettings {
+            thermal_mode: mode.to_string(),
+            thermal_timeout_secs: 60,
+            ..AppSettings::default()
+        };
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+
+        let completed = run_thermal_conditioning_with_sensor(
+            &settings,
+            &mut cancel_rx,
+            || None,
+            |_log| {},
+            |_status| {},
+        )
+        .await;
+
+        assert!(completed, "{mode} must not block the run");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 }

@@ -7,8 +7,8 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233584e4'/%3E%3Cpolygon points='17 5 8 18 15 18 14 27 24 14 17 14 17 5' fill='%23ffffff'/%3E%3C/svg%3E" />
     
 <script type="module">
-import init, * as bindings from '/benchhub-gui-a32262bcc238e263.js';
-const wasm = await init({ module_or_path: '/benchhub-gui-313fc87bc4c22a4d_bg.wasm' });
+import init, * as bindings from '/benchhub-gui-7804ec3d29ded792.js';
+const wasm = await init({ module_or_path: '/benchhub-gui-2a1ce0b04b4988d1_bg.wasm' });
 
 
 window.wasmBindings = bindings;
@@ -60,6 +60,7 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
         width: 100vw;
         overflow: hidden;
         font-family: var(--font-family);
+        background: var(--window-bg);
         user-select: none;
       }
 
@@ -166,13 +167,14 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
 
       .status-dot.running {
         background: var(--color-warning);
-        animation: pulse 1.5s infinite;
+        /* Discrete steps: a smooth animation would repaint at full frame rate for the whole
+           benchmark and distort the very results being measured. */
+        animation: pulse 1.6s steps(1) infinite;
       }
 
       @keyframes pulse {
-        0% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.4; transform: scale(1.2); }
-        100% { opacity: 1; transform: scale(1); }
+        0% { opacity: 1; }
+        50% { opacity: 0.4; }
       }
 
       /* Content Area */
@@ -673,6 +675,11 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
         gap: 0.5rem;
       }
 
+      .catalog-version-row select {
+        /* Let long version names shrink instead of overflowing the card. */
+        min-width: 0;
+      }
+
       .empty-grid-state {
         grid-column: 1 / -1;
         padding: 3rem;
@@ -803,7 +810,6 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
         position: fixed;
         inset: 0;
         background: rgba(0, 0, 0, 0.65);
-        backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -831,6 +837,122 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
 
       .modal-panel.modal-panel-details {
         max-width: 920px;
+      }
+
+      .modal-panel.modal-panel-config {
+        /* Keep the buttons visible while a long form scrolls. */
+        overflow: hidden;
+      }
+
+      .modal-panel-config .modal-body {
+        overflow-y: auto;
+        min-height: 0;
+        padding-right: 0.5rem;
+      }
+
+      .config-intro {
+        margin: 0 0 1rem 0;
+        font-size: 0.85rem;
+        color: var(--text-secondary);
+      }
+
+      .config-section {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+
+      .config-row {
+        flex-wrap: nowrap;
+      }
+
+      .config-row .settings-info {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .config-row .inline-control {
+        flex-shrink: 0;
+        justify-content: flex-end;
+        max-width: 55%;
+      }
+
+      .settings-info p.config-default-hint {
+        color: var(--accent-color);
+      }
+
+      .settings-info p.config-error,
+      .config-block p.config-error {
+        color: var(--color-error);
+        font-weight: 600;
+      }
+
+      input[type="text"].invalid {
+        border-color: var(--color-error) !important;
+      }
+
+      .config-input-number,
+      .config-input-resolution {
+        width: 7.5rem;
+      }
+
+      .config-input-path {
+        width: 17rem;
+        max-width: 100%;
+      }
+
+      .config-input-args {
+        width: 100%;
+        box-sizing: border-box;
+        font-family: monospace;
+      }
+
+      .config-advanced {
+        margin-top: 1rem;
+      }
+
+      .config-advanced summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--accent-color);
+        margin-bottom: 0.75rem;
+      }
+
+      .config-block {
+        margin-top: 1.1rem;
+      }
+
+      .config-block h4 {
+        margin: 0 0 0.25rem 0;
+        font-size: 0.95rem;
+        color: var(--text-primary);
+      }
+
+      .config-block p {
+        margin: 0 0 0.5rem 0;
+        font-size: 0.8rem;
+        color: var(--text-secondary);
+      }
+
+      .config-preview {
+        display: block;
+        padding: 0.65rem 0.85rem;
+        background: var(--view-bg);
+        border: 1px solid var(--card-border);
+        border-radius: var(--radius-widget);
+        font-size: 0.8rem;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        word-break: break-word;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .history-version {
+        max-width: 15rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
       .details-summary-strip {
@@ -1068,7 +1190,7 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
         cursor: pointer;
       }
     </style>
-  <link rel="modulepreload" href="/benchhub-gui-a32262bcc238e263.js" crossorigin="anonymous" integrity="sha384-a+j84+TcoH1guLqvDji2JCzsBAbCsENhItkWOqs6wD8E+CR1rPbmUXJ+DiUUpC+K"><link rel="preload" href="/benchhub-gui-313fc87bc4c22a4d_bg.wasm" crossorigin="anonymous" integrity="sha384-A1/ZTgxnPYcKahbWoYI5M1luKl60/PowOoV4UDv1p4mB14dJPEzZpsVXamWXMj8c" as="fetch" type="application/wasm"></head>
+  <link rel="modulepreload" href="/benchhub-gui-7804ec3d29ded792.js" crossorigin="anonymous" integrity="sha384-zO31+7CKtKdr+6JpQMTv5E20EdirCwYGTfckgJou8n4iHaXAlzTvRUngTrlFRB0h"><link rel="preload" href="/benchhub-gui-2a1ce0b04b4988d1_bg.wasm" crossorigin="anonymous" integrity="sha384-LN0GK45LFIJ6BYZshYO+9tvWoK/fCydhbLOKgQs56nUtoQgVwTt6AB5tPZYLwRsK" as="fetch" type="application/wasm"></head>
   <body>
   </body>
 </html>

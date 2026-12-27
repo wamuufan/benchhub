@@ -8,7 +8,6 @@
 use crate::models::GpuMode;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Host runtime packaging context in which the daemon executes benchmarks.
@@ -184,6 +183,9 @@ pub fn list_dir_contents_recursive(dir: &Path, max_entries: usize) -> Vec<String
         }
         if let Ok(entries) = std::fs::read_dir(current) {
             for entry in entries.flatten() {
+                if results.len() >= max_entries {
+                    return;
+                }
                 let path = entry.path();
                 let rel = path
                     .strip_prefix(base)
@@ -255,8 +257,6 @@ pub fn inject_graphics_env(cmd: &mut Command) {
     }
 }
 
-/// Applies GPU selection environment variables (`NvidiaDgpu`, `Integrated`, or `Auto`),
-/// including Snap Vulkan ICD mapping when running inside a Snap sandbox.
 /// Discovers Vulkan ICD JSON files matching NVIDIA dGPU (`want_nvidia = true`)
 /// or Mesa/AMD/Intel integrated GPUs (`want_nvidia = false`) across standard Linux paths.
 fn find_vulkan_icd_files(want_nvidia: bool) -> Option<String> {
@@ -306,7 +306,8 @@ fn find_vulkan_icd_files(want_nvidia: bool) -> Option<String> {
 }
 
 /// Configures environment variables (`__NV_PRIME_RENDER_OFFLOAD`, `DRI_PRIME`, `VK_ICD_FILENAMES`,
-/// `VK_DRIVER_FILES`) to steer OpenGL and Vulkan applications toward the requested GPU.
+/// `VK_DRIVER_FILES`) to steer OpenGL and Vulkan applications toward the requested GPU,
+/// including the Snap Vulkan ICD mapping when running inside a Snap sandbox.
 pub fn inject_gpu_env(cmd: &mut Command, gpu_mode: GpuMode) {
     match gpu_mode {
         GpuMode::NvidiaDgpu => {
@@ -367,28 +368,27 @@ pub async fn inject_runner_env(cmd: &mut Command, work_dir: &Path, gpu_mode: Gpu
     inject_gpu_env(cmd, gpu_mode);
 }
 
-/// Recursively ensures executable permissions (`0o755`) on runner scripts and ELF binaries.
-pub async fn set_permissions_recursive(dir: &Path, _mode: u32) -> Result<()> {
-    ensure_executable_permissions(dir).await
-}
-
 /// Walks `dir` and marks scripts, binaries inside `/bin`, and ELF executables as `0o755`.
 pub async fn ensure_executable_permissions(dir: &Path) -> Result<()> {
-    if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
-        return Ok(());
-    }
+    // Runners can hold thousands of files: walk them in one blocking task instead of paying a
+    // thread-pool round trip for every directory entry.
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || mark_executables(dir)).await?;
+    Ok(())
+}
+
+fn mark_executables(dir: PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let mut stack = vec![dir.to_path_buf()];
+    let mut stack = vec![dir];
 
     while let Some(current_dir) = stack.pop() {
-        let mut entries = match tokio::fs::read_dir(&current_dir).await {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(entries) = std::fs::read_dir(&current_dir) else {
+            continue;
         };
 
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        for entry in entries.flatten() {
             let path = entry.path();
-            let meta = match entry.metadata().await {
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
@@ -460,25 +460,25 @@ pub async fn ensure_executable_permissions(dir: &Path) -> Result<()> {
                                         | "tar"
                                 )
                             });
-                    if skip_magic_check {
-                        false
-                    } else if let Ok(mut file) = tokio::fs::File::open(&path).await {
-                        let mut header = [0u8; 4];
-                        file.read_exact(&mut header).await.is_ok() && &header == b"\x7fELF"
-                    } else {
-                        false
-                    }
+                    !skip_magic_check && has_elf_magic(&path)
                 };
 
                 if needs_chmod {
                     let mut perms = meta.permissions();
                     perms.set_mode(0o755);
-                    let _ = tokio::fs::set_permissions(&path, perms).await;
+                    let _ = std::fs::set_permissions(&path, perms);
                 }
             }
         }
     }
-    Ok(())
+}
+
+fn has_elf_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|_| &header == b"\x7fELF")
 }
 
 /// Sends `SIGKILL` to the negative process group ID corresponding to `pid`.

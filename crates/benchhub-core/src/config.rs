@@ -44,7 +44,10 @@ pub fn load_settings(path: &Path) -> AppSettings {
     }
 }
 
-fn save_settings_unlocked(path: &Path, settings: &AppSettings) -> anyhow::Result<()> {
+/// Atomically saves sanitized application settings to the specified path.
+/// Writes to a unique temporary file in the target directory and renames it to prevent corruption.
+pub fn save_settings(path: &Path, settings: &AppSettings) -> anyhow::Result<()> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut validated = settings.clone();
     validated.sanitize();
 
@@ -93,23 +96,4 @@ fn save_settings_unlocked(path: &Path, settings: &AppSettings) -> anyhow::Result
 
     tracing::debug!("Settings successfully saved: {:?}", path);
     Ok(())
-}
-
-/// Atomically saves sanitized application settings to the specified path.
-/// Writes to a unique temporary file in the target directory and renames it to prevent corruption.
-pub fn save_settings(path: &Path, settings: &AppSettings) -> anyhow::Result<()> {
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    save_settings_unlocked(path, settings)
-}
-
-/// Helper function to load, modify, and atomically persist settings.
-pub fn update_settings<F>(path: &Path, updater: F) -> anyhow::Result<AppSettings>
-where
-    F: FnOnce(&mut AppSettings),
-{
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut settings = load_settings(path);
-    updater(&mut settings);
-    save_settings_unlocked(path, &settings)?;
-    Ok(settings)
 }

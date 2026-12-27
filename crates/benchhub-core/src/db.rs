@@ -171,15 +171,26 @@ impl Db {
             ("avg_power", "avg_power_w"),
         ] {
             if existing_cols.iter().any(|c| c == old_col) {
+                // Runs on every startup: only fill values that were never migrated, otherwise the
+                // legacy column default would overwrite the metrics of newer runs.
                 let _ = conn.execute(
                     &format!(
-                        "UPDATE runs SET {} = {} WHERE {} IS NOT NULL;",
-                        new_col, old_col, old_col
+                        "UPDATE runs SET {new_col} = {old_col}
+                         WHERE {old_col} IS NOT NULL AND {old_col} != 0
+                           AND ({new_col} IS NULL OR {new_col} = 0);"
                     ),
                     [],
                 );
             }
         }
+
+        // `methodology_parent_id` may have just been added, so its index cannot live in the schema.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_runs_timestamp ON runs(timestamp);
+             CREATE INDEX IF NOT EXISTS idx_runs_methodology_parent
+                 ON runs(methodology_parent_id) WHERE methodology_parent_id IS NOT NULL;",
+        )
+        .context("Failed to create run indexes")?;
 
         let telemetry_migrations: &[(&str, &str)] = &[
             ("cpu_usage", "REAL DEFAULT 0.0"),
@@ -556,12 +567,18 @@ impl Db {
 
         let search_trimmed = search.trim();
         if !search_trimmed.is_empty() {
-            query.push_str(" AND (benchmark_id LIKE ? OR preset_or_version LIKE ? OR category LIKE ? OR system_info_summary LIKE ?)");
+            query.push_str(" AND (benchmark_id LIKE ? OR preset_or_version LIKE ? OR category LIKE ? OR system_info_summary LIKE ?");
             let pattern = format!("%{}%", search_trimmed);
             query_params.push(Box::new(pattern.clone()));
             query_params.push(Box::new(pattern.clone()));
             query_params.push(Box::new(pattern.clone()));
             query_params.push(Box::new(pattern));
+            // Run IDs are shown as `#12`, so accept both `12` and `#12`.
+            if let Ok(run_id) = search_trimmed.trim_start_matches('#').parse::<i64>() {
+                query.push_str(" OR id = ?");
+                query_params.push(Box::new(run_id));
+            }
+            query.push(')');
         }
 
         let cat_trimmed = category.trim();
@@ -657,39 +674,11 @@ impl Db {
             .context("Failed to clear runs table")?;
         tx.commit()
             .context("Failed to commit clear_history transaction")?;
+        // SQLite keeps freed pages in the file; hand the space back now that it is empty.
+        if let Err(err) = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
+            tracing::warn!("Failed to compact database after clearing history: {}", err);
+        }
         Ok(())
-    }
-
-    pub fn insert_telemetry_point(&self, run_id: i64, sample: &TelemetryData) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT INTO telemetry_points (run_id, timestamp_ms, cpu_temp, gpu_temp, cpu_usage, gpu_usage, cpu_freq_mhz, gpu_freq_mhz, vram_freq_mhz, power_watt, gpu_power_watt, ac_power_watt, ram_usage_mb, vram_usage_mb, cpu_throttle, gpu_throttle)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                run_id,
-                sample.timestamp,
-                sample.cpu_temp,
-                sample.gpu_temp,
-                sample.cpu_usage,
-                sample.gpu_usage,
-                sample.cpu_freq,
-                sample.gpu_freq_mhz,
-                sample.vram_freq_mhz,
-                sample.power_w,
-                sample.gpu_power_w,
-                sample.ac_power_w,
-                sample.ram_usage_mb,
-                sample.vram_usage_mb,
-                sample.cpu_throttle,
-                sample.gpu_throttle,
-            ],
-        )
-        .with_context(|| format!("Failed to insert telemetry sample for run_id {}", run_id))?;
-        Ok(())
-    }
-
-    pub fn insert_telemetry_sample(&self, run_id: i64, sample: &TelemetryData) -> Result<()> {
-        self.insert_telemetry_point(run_id, sample)
     }
 
     pub fn insert_telemetry_batch(&self, run_id: i64, samples: &[TelemetryData]) -> Result<()> {

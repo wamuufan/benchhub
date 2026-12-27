@@ -1,11 +1,6 @@
-use benchhub_core::bench_config::{
-    filter_safe_custom_args, is_safe_custom_arg, validate_custom_arg,
-};
 use benchhub_core::engine::{validate_download_command, BenchmarkEngine};
-use benchhub_core::models::BenchmarkProfile;
-use benchhub_core::utils::{
-    ensure_path_within, is_safe_path, normalize_path, sanitize_filename, sanitize_identifier,
-};
+use benchhub_core::models::{is_safe_custom_arg, validate_custom_arg, BenchmarkProfile};
+use benchhub_core::utils::{ensure_path_within, normalize_path, sanitize_identifier};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
@@ -67,22 +62,6 @@ fn test_sanitize_identifier_rejects_command_injection_and_control_chars() {
 }
 
 #[test]
-fn test_sanitize_filename() {
-    assert_eq!(
-        sanitize_filename("export_2026.csv").unwrap(),
-        "export_2026.csv"
-    );
-    assert_eq!(sanitize_filename("run.log").unwrap(), "run.log");
-
-    assert!(sanitize_filename("../evil.csv").is_err());
-    assert!(sanitize_filename("/tmp/evil.csv").is_err());
-    assert!(sanitize_filename("a/b.log").is_err());
-    assert!(sanitize_filename("run\0.log").is_err());
-    assert!(sanitize_filename("").is_err());
-    assert!(sanitize_filename("   ").is_err());
-}
-
-#[test]
 fn test_normalize_path_resolution() {
     assert_eq!(
         normalize_path(Path::new("/home/user/benchhub/runners/../logs")),
@@ -106,7 +85,6 @@ fn test_ensure_path_within_valid_subpaths() {
 
     assert!(ensure_path_within(base, target1).is_ok());
     assert!(ensure_path_within(base, target2).is_ok());
-    assert!(is_safe_path(base, target1));
 }
 
 #[test]
@@ -227,11 +205,6 @@ fn test_custom_args_safety_validation() {
     assert!(!is_safe_custom_arg(">file"));
     assert!(!is_safe_custom_arg("<file"));
     assert!(validate_custom_arg("foo;bar").is_err());
-
-    // Test filter_safe_custom_args
-    let mixed = "-threads 8 -o /tmp/evil -y --output=out.txt ../traversal -tune film";
-    let filtered = filter_safe_custom_args(mixed);
-    assert_eq!(filtered, vec!["-threads", "8", "-tune", "film"]);
 }
 
 #[test]

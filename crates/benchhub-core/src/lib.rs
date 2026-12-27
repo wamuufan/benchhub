@@ -4,7 +4,6 @@
 //!
 //! # Modules
 //!
-//! - `bench_config`: Parsing and defining specific benchmarks.
 //! - `config`: Application configuration and settings parsing.
 //! - `db`: SQLite database interaction for run history and metadata.
 //! - `engine`: Benchmark execution engine separated into `platform_env`, core runner, and per-benchmark `adapters`.
@@ -17,7 +16,6 @@
 //! - `thermal`: Thermal conditioning routines before benchmark execution.
 //! - `utils`: Miscellaneous helper functions and string manipulation.
 
-pub mod bench_config;
 pub mod config;
 pub mod db;
 pub mod engine;

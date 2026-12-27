@@ -1757,8 +1757,11 @@ mod tests {
             .run_version_custom(
                 &profile,
                 "7.0.0",
-                Some(&custom_args),
-                Some(300),
+                crate::engine::RunOverrides {
+                    args: Some(custom_args),
+                    timeout_secs: Some(300),
+                    ..Default::default()
+                },
                 cancel_rx,
                 Some(log_path),
                 crate::models::GpuMode::Auto,

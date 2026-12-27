@@ -5,20 +5,21 @@
 
 use crate::components::nav_header::AppTab;
 use crate::components::{
-    apply_system_locale_async, spawn_toast_listener, CompareModal, ConfirmModal, CustomArgsModal,
-    EulaModal, GroupModal, HistoryTab, MonitorTab, NavHeader, ProfileCatalogKind,
-    ProfileCatalogTab, RunDetailsModal, SettingsTab,
+    apply_system_locale_async, set_if_changed, spawn_toast_listener, BenchmarkConfigModal,
+    CompareModal, ConfigTarget, ConfirmModal, EulaModal, GroupModal, HistoryTab, MonitorTab,
+    NavHeader, ProfileCatalogKind, ProfileCatalogTab, RunDetailsModal, SettingsTab,
 };
 use crate::i18n::{detect_system_language, t, translate_notification, Language};
 use crate::tauri_bridge;
 use crate::theme::ThemeState;
 use benchhub_types::{
-    ActiveTaskInfo, DaemonNotification, DaemonStateSnapshot, GpuMode, QueueItem, RunComparisonDiff,
-    RunResult, TelemetryData, TerminalRingBuffer,
+    ActiveTaskInfo, BenchmarkConfig, DaemonNotification, DaemonStateSnapshot, GpuMode, QueueItem,
+    RunComparisonDiff, RunResult, TelemetryData, TerminalRingBuffer, MAX_TERMINAL_BUFFER_LINES,
+    MIN_TERMINAL_BUFFER_LINES,
 };
 use leptos::either::Either;
 use leptos::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[component]
 pub fn App() -> impl IntoView {
@@ -36,7 +37,7 @@ pub fn App() -> impl IntoView {
     let terminal_buf = RwSignal::new(TerminalRingBuffer::new(500));
     let initial_logs_hydrated = RwSignal::new(false);
     let now_epoch_ms = RwSignal::new(js_sys::Date::now() as i64);
-    let custom_args_map = RwSignal::new(HashMap::<String, String>::new());
+    let benchmark_configs = RwSignal::new(BTreeMap::<String, BenchmarkConfig>::new());
     let installed_map = RwSignal::new(HashMap::<String, bool>::new());
     let installed_versions_map = RwSignal::new(HashMap::<String, bool>::new());
     let queue_items = RwSignal::new(Vec::<QueueItem>::new());
@@ -47,42 +48,63 @@ pub fn App() -> impl IntoView {
 
     // Modal Visibility Signals
     let show_eula_modal = RwSignal::new(Option::<(String, String)>::None);
-    let show_custom_args_modal = RwSignal::new(Option::<(String, String, String)>::None);
+    let show_config_modal = RwSignal::new(Option::<ConfigTarget>::None);
     let show_details_modal = RwSignal::new(Option::<RunResult>::None);
     let show_compare_modal = RwSignal::new(Option::<RunComparisonDiff>::None);
     let show_group_modal = RwSignal::new(Option::<Vec<i64>>::None);
     let show_confirm_modal = RwSignal::new(Option::<(String, String)>::None);
 
-    let show_toast = move |msg: String, is_err: bool| {
-        let next = toast_seq.get_untracked().wrapping_add(1);
-        toast_seq.set(next);
-        status_toast.set(Some((msg, is_err)));
-        if !is_err {
+    let show_toast = move |msg: String, is_err: bool| status_toast.set(Some((msg, is_err)));
+
+    // Dismiss informational toasts after 5 seconds, whichever component raised them. Errors stay
+    // until dismissed, and a newer toast is never closed by the timer of an older one.
+    Effect::new(move |_| {
+        let is_info = status_toast.with(|toast| matches!(toast, Some((_, false))));
+        let seq = toast_seq.get_untracked().wrapping_add(1);
+        toast_seq.set(seq);
+        if is_info {
             leptos::task::spawn_local(async move {
                 crate::theme::sleep_ms(5000).await;
-                if toast_seq.get_untracked() == next {
+                if toast_seq.get_untracked() == seq {
                     status_toast.set(None);
                 }
             });
         }
-    };
+    });
+
+    // The UI scale drives the root font size, so the variable has to live on <html>.
+    Effect::new(move |_| theme_state.apply_ui_scale_to_document());
+
+    // CSS `text-transform` follows the document language (Turkish has a dotted capital I).
+    Effect::new(move |_| {
+        let code = lang.get().code();
+        if let Some(root) = web_sys::window()
+            .and_then(|win| win.document())
+            .and_then(|doc| doc.document_element())
+        {
+            let _ = root.set_attribute("lang", code);
+        }
+    });
 
     let apply_snapshot = move |snapshot: DaemonStateSnapshot, sync_lang_and_theme: bool| {
-        installed_map.set(snapshot.installed_map);
-        installed_versions_map.set(snapshot.installed_versions_map);
-        active_run.set(snapshot.active_task);
-        queue_items.set(snapshot.queue);
-        is_queue_running.set(snapshot.is_queue_running);
-        let limit = snapshot.settings.terminal_buffer_lines.clamp(50, 1000);
+        set_if_changed(installed_map, snapshot.installed_map);
+        set_if_changed(installed_versions_map, snapshot.installed_versions_map);
+        set_if_changed(active_run, snapshot.active_task);
+        set_if_changed(queue_items, snapshot.queue);
+        set_if_changed(is_queue_running, snapshot.is_queue_running);
+        set_if_changed(benchmark_configs, snapshot.settings.benchmark_configs);
+        let limit = snapshot
+            .settings
+            .terminal_buffer_lines
+            .clamp(MIN_TERMINAL_BUFFER_LINES, MAX_TERMINAL_BUFFER_LINES);
         if terminal_buf.with_untracked(|buf| buf.max_lines() != limit) {
             terminal_buf.update(|buf| buf.set_max_lines(limit));
         }
 
-        if !initial_logs_hydrated.get_untracked() {
+        // Routine state events carry no terminal history; only a snapshot that does may hydrate.
+        if !initial_logs_hydrated.get_untracked() && !snapshot.recent_terminal_logs.is_empty() {
             initial_logs_hydrated.set(true);
-            if !snapshot.recent_terminal_logs.is_empty()
-                && terminal_buf.with_untracked(|b| b.is_empty())
-            {
+            if terminal_buf.with_untracked(|b| b.is_empty()) {
                 terminal_buf.update(|buf| {
                     buf.replace_from_snapshot_lines(&snapshot.recent_terminal_logs);
                 });
@@ -163,7 +185,8 @@ pub fn App() -> impl IntoView {
     spawn_toast_listener(
         status_toast,
         tauri_bridge::listen_terminal_log(move |chunk| {
-            terminal_buf.update(|buf| buf.push_str(&chunk));
+            // The daemon sanitizes terminal text before broadcasting it.
+            terminal_buf.update(|buf| buf.push_cleaned(&chunk));
         }),
     );
 
@@ -174,46 +197,23 @@ pub fn App() -> impl IntoView {
         }),
     );
 
-    // Lightweight 1-second clock ticker while any task is active
-    leptos::task::spawn_local(async move {
-        loop {
-            crate::theme::sleep_ms(1000).await;
-            if active_run.with_untracked(|r| r.is_some()) {
-                now_epoch_ms.set(js_sys::Date::now() as i64);
-            }
+    // 1-second clock that only exists while a task is active, so an idle window never wakes up
+    let has_active_run = Memo::new(move |_| active_run.with(|r| r.is_some()));
+    let clock_seq = RwSignal::new(0u64);
+    Effect::new(move |_| {
+        let seq = clock_seq.get_untracked().wrapping_add(1);
+        clock_seq.set(seq);
+        if has_active_run.get() {
+            leptos::task::spawn_local(async move {
+                while clock_seq.get_untracked() == seq {
+                    now_epoch_ms.set(js_sys::Date::now() as i64);
+                    crate::theme::sleep_ms(1000).await;
+                }
+            });
         }
     });
 
     // Modal Callback Handlers
-    let on_custom_args_save = move |id: String, _ver: String, args: String| {
-        let trimmed = (!args.trim().is_empty()).then(|| args.clone());
-        custom_args_map.update(|map| {
-            map.insert(id.clone(), args);
-        });
-        if !is_queue_running.get_untracked() {
-            let mut updated = queue_items.get_untracked();
-            let mut changed = false;
-            for item in &mut updated {
-                if item.id == id && item.custom_args != trimmed {
-                    item.custom_args = trimmed.clone();
-                    changed = true;
-                }
-            }
-            if changed {
-                queue_items.set(updated.clone());
-                leptos::task::spawn_local(async move {
-                    if let Err(err) = tauri_bridge::set_queue(&updated).await {
-                        show_toast(err, true);
-                    }
-                });
-            }
-        }
-        show_toast(
-            t(lang.get_untracked(), "custom_args_saved_msg").to_string(),
-            false,
-        );
-    };
-
     let on_group_assign = move |run_ids: Vec<i64>, group_name: String| {
         leptos::task::spawn_local(async move {
             match tauri_bridge::group_runs(&run_ids, &group_name).await {
@@ -274,8 +274,8 @@ pub fn App() -> impl IntoView {
                                 active_run=active_run
                                 status_toast=status_toast
                                 show_eula_modal=show_eula_modal
-                                show_custom_args_modal=show_custom_args_modal
-                                custom_args_map=custom_args_map
+                                show_config_modal=show_config_modal
+                                benchmark_configs=benchmark_configs
                                 installed_map=installed_map
                                 installed_versions_map=installed_versions_map
                                 queue_items=queue_items
@@ -360,10 +360,11 @@ pub fn App() -> impl IntoView {
                 last_stopped_task=last_stopped_task
             />
 
-            <CustomArgsModal
-                target=show_custom_args_modal
+            <BenchmarkConfigModal
+                target=show_config_modal
                 lang=lang
-                on_save=on_custom_args_save
+                configs=benchmark_configs
+                status_toast=status_toast
             />
 
             <CompareModal

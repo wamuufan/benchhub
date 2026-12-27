@@ -1,8 +1,7 @@
 //! Modal Dialog Overlays
 //!
-//! Provides interactive modals for package installation confirmations (EULA),
-//! custom benchmark argument configuration with security filters, side-by-side run comparisons,
-//! group assignments, run details inspection, and generic action confirmations.
+//! Provides interactive modals for package installation confirmations (EULA), side-by-side run
+//! comparisons, group assignments, run details inspection, and generic action confirmations.
 
 use super::icons::{Icon, IconKind};
 use super::nav_header::AppTab;
@@ -16,7 +15,7 @@ use crate::i18n::{
     translate_throttle_status, Language,
 };
 use crate::tauri_bridge;
-use benchhub_types::{is_safe_custom_arg, RunComparisonDiff, RunResult, TerminalRingBuffer};
+use benchhub_types::{RunComparisonDiff, RunResult, TerminalRingBuffer};
 use leptos::prelude::*;
 use std::collections::HashSet;
 
@@ -383,95 +382,6 @@ pub fn EulaModal(
                                 }
                             }}
                         </Show>
-                    </ModalShell>
-                }
-            })
-        }}
-    }
-}
-
-fn validate_custom_args_input(lang: Language, raw: &str) -> Option<String> {
-    raw.split_whitespace()
-        .find(|token| !is_safe_custom_arg(token))
-        .map(|bad| format!("{} '{}'", t(lang, "modal_args_forbidden"), bad))
-}
-
-#[component]
-pub fn CustomArgsModal<F>(
-    target: RwSignal<Option<(String, String, String)>>,
-    lang: RwSignal<Language>,
-    on_save: F,
-) -> impl IntoView
-where
-    F: Fn(String, String, String) + Send + Sync + Copy + 'static,
-{
-    let input_args = RwSignal::new(String::new());
-    let error_msg = RwSignal::new(Option::<String>::None);
-
-    Effect::new(move |_| {
-        if let Some((_, _, ref args)) = target.get() {
-            input_args.set(args.clone());
-            error_msg.set(None);
-        }
-    });
-
-    view! {
-        {move || {
-            target.get().map(|(id, version, _)| {
-                let l = lang.get();
-                let id_clone = id.clone();
-                let ver_clone = version.clone();
-
-                let on_input = move |ev| {
-                    let val = event_target_value(&ev);
-                    error_msg.set(validate_custom_args_input(lang.get_untracked(), &val));
-                    input_args.set(val);
-                };
-
-                let on_save_click = move |_| {
-                    let val = input_args.get();
-                    if let Some(err) = validate_custom_args_input(lang.get_untracked(), &val) {
-                        error_msg.set(Some(err));
-                    } else {
-                        target.set(None);
-                        on_save(id_clone.clone(), ver_clone.clone(), val);
-                    }
-                };
-
-                let close_cb = Callback::new(move |_| target.set(None));
-                let header = view! { <h3>{t(l, "modal_args_title")}</h3> }.into_any();
-                let footer = view! {
-                    <button class="btn btn-secondary" on:click=move |_| target.set(None)>
-                        {t(l, "modal_eula_cancel")}
-                    </button>
-                    <button class="btn btn-primary" on:click=on_save_click>
-                        {t(l, "modal_args_apply")}
-                    </button>
-                }.into_any();
-
-                view! {
-                    <ModalShell header=header footer=footer on_close=close_cb>
-                        <p>{t(l, "modal_args_desc")}</p>
-                        <div style="margin: 0.5rem 0;">
-                            <span class="badge badge-info">
-                                {format!("{} ({})", bench_name(l, &id, &id), version)}
-                            </span>
-                        </div>
-                        <div style="display: flex; flex-direction: column; gap: 0.5rem; margin-top: 1rem;">
-                            <input
-                                type="text"
-                                style="width: 100%; font-family: monospace;"
-                                placeholder=t(l, "modal_args_placeholder")
-                                prop:value=move || input_args.get()
-                                on:input=on_input
-                            />
-                            {move || error_msg.get().map(|err| view! {
-                                <div style="color: var(--color-error); font-size: 0.82rem; font-weight: 500; display: inline-flex; align-items: center; gap: 0.35rem;">
-                                    <Icon kind=IconKind::AlertTriangle size=14 />
-                                    <span>{err}</span>
-                                </div>
-                            })}
-                        </div>
                     </ModalShell>
                 }
             })

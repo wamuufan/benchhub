@@ -9,17 +9,21 @@ pub use platform_env::{
     ensure_executable_permissions, ensure_gthread_shim, find_system_ca_bundle, find_system_ca_dir,
     inject_gpu_env, inject_graphics_env, inject_ssl_env, is_archive_or_installer,
     is_dynamically_broken, is_dynamically_linked_elf, is_elf_or_script, kill_process_group,
-    list_dir_contents_recursive, set_permissions_recursive, RuntimeSandbox,
+    list_dir_contents_recursive, RuntimeSandbox,
 };
 
 use crate::models::{BenchmarkProfile, GpuMode};
 use crate::utils::{ensure_path_within, sanitize_identifier};
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+/// Marker file written into a runner directory once its installation completed.
+const INSTALL_MARKER: &str = ".successfully-installed";
 
 /// Error returned when an active benchmark installation is cancelled by the client.
 #[derive(Debug)]
@@ -54,25 +58,31 @@ fn format_elapsed_mm_ss(secs: u64) -> String {
 }
 
 /// Inspects total regular-file bytes and file count under `dir` (bounded traversal).
+/// Runs as a single blocking task, since a thread-pool round trip per entry costs far more than
+/// the metadata lookup itself.
 async fn inspect_dir_progress(dir: &Path) -> (u64, usize) {
-    if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
-        return (0, 0);
-    }
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || measure_dir(dir))
+        .await
+        .unwrap_or_default()
+}
+
+fn measure_dir(dir: PathBuf) -> (u64, usize) {
     let mut total_bytes = 0u64;
     let mut file_count = 0usize;
-    let mut stack = vec![dir.to_path_buf()];
+    let mut stack = vec![dir];
     let mut visited_entries = 0usize;
 
     while let Some(current) = stack.pop() {
-        let Ok(mut rd) = tokio::fs::read_dir(&current).await else {
+        let Ok(entries) = std::fs::read_dir(&current) else {
             continue;
         };
-        while let Ok(Some(entry)) = rd.next_entry().await {
+        for entry in entries.flatten() {
             visited_entries += 1;
             if visited_entries > 25_000 {
                 return (total_bytes, file_count);
             }
-            let Ok(meta) = entry.metadata().await else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
@@ -263,6 +273,17 @@ pub struct BenchmarkRunOutput {
     pub exit_code: Option<i32>,
 }
 
+/// Deviations of a single run from the manifest.
+#[derive(Debug, Clone, Default)]
+pub struct RunOverrides {
+    /// Replaces the manifest's `run_args`.
+    pub args: Option<Vec<String>>,
+    /// Extra environment variables for the benchmark process.
+    pub env: BTreeMap<String, String>,
+    /// Terminates the run after this many seconds; `None` or zero means no limit.
+    pub timeout_secs: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct BenchmarkEngine {
     base_dir: PathBuf,
@@ -309,63 +330,78 @@ impl BenchmarkEngine {
         ensure_path_within(&runners_dir, &target)
     }
 
+    /// Returns the directory of an installed runner, or the directory it would be installed into.
     pub async fn get_active_runner_dir_async(&self, id: &str, version: &str) -> Result<PathBuf> {
+        match self.find_installed_dir(id, version).await? {
+            Some(installed) => Ok(installed),
+            None => self.get_version_runner_dir(id, version),
+        }
+    }
+
+    /// Locates the directory holding a completed installation of `id` / `version`.
+    ///
+    /// Falls back to the legacy `<id><major>` layout for explicit versions, and to any installed
+    /// version when `version` is empty.
+    async fn find_installed_dir(&self, id: &str, version: &str) -> Result<Option<PathBuf>> {
+        let runners_dir = self.get_runners_dir();
         let ver_dir = self.get_version_runner_dir(id, version)?;
-        if tokio::fs::try_exists(ver_dir.join(".successfully-installed"))
-            .await
-            .unwrap_or(false)
-        {
-            return Ok(ver_dir);
+        if Self::has_install_marker(&ver_dir).await {
+            return Ok(Some(ver_dir));
         }
+
         if !version.is_empty() {
-            let major = version.split('.').next().unwrap_or(version);
-            if let Ok(safe_major) = sanitize_identifier(major) {
-                let safe_id = sanitize_identifier(id)?;
-                let suffixed = self
-                    .get_runners_dir()
-                    .join(format!("{}{}", safe_id, safe_major));
-                if let Ok(safe_suffixed) = ensure_path_within(&self.get_runners_dir(), &suffixed) {
-                    if tokio::fs::try_exists(safe_suffixed.join(".successfully-installed"))
-                        .await
-                        .unwrap_or(false)
-                    {
-                        return Ok(safe_suffixed);
+            if let Some(legacy_dir) = self.legacy_major_dir(id, version) {
+                if Self::has_install_marker(&legacy_dir).await {
+                    return Ok(Some(legacy_dir));
+                }
+            }
+            return Ok(None);
+        }
+
+        if let Ok(mut entries) = tokio::fs::read_dir(&ver_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                // Hidden entries are install backups, not usable versions.
+                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let candidate = entry.path();
+                if Self::has_install_marker(&candidate).await {
+                    if let Ok(safe_dir) = ensure_path_within(&runners_dir, &candidate) {
+                        return Ok(Some(safe_dir));
                     }
                 }
             }
-            return Ok(ver_dir);
         }
-        let base_dir = self.get_runner_dir(id)?;
-        if tokio::fs::try_exists(base_dir.join(".successfully-installed"))
+        Ok(None)
+    }
+
+    /// Path used by the legacy `<id><major>` runner layout (e.g. `geekbench6`), if valid.
+    fn legacy_major_dir(&self, id: &str, version: &str) -> Option<PathBuf> {
+        let safe_id = sanitize_identifier(id).ok()?;
+        let major = version.split('.').next().unwrap_or(version);
+        let safe_major = sanitize_identifier(major).ok()?;
+        let runners_dir = self.get_runners_dir();
+        let legacy_dir = runners_dir.join(format!("{}{}", safe_id, safe_major));
+        ensure_path_within(&runners_dir, &legacy_dir).ok()
+    }
+
+    async fn has_install_marker(dir: &Path) -> bool {
+        tokio::fs::try_exists(dir.join(INSTALL_MARKER))
             .await
             .unwrap_or(false)
-        {
-            return Ok(base_dir);
-        }
-        if let Ok(mut entries) = tokio::fs::read_dir(&base_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let p = entry.path();
-                if let Ok(meta) = entry.metadata().await {
-                    if meta.is_dir()
-                        && tokio::fs::try_exists(p.join(".successfully-installed"))
-                            .await
-                            .unwrap_or(false)
-                    {
-                        if let Ok(safe_p) = ensure_path_within(&self.get_runners_dir(), &p) {
-                            return Ok(safe_p);
-                        }
-                    }
-                }
-            }
-        }
-        if tokio::fs::try_exists(&ver_dir).await.unwrap_or(false) {
-            return Ok(ver_dir);
-        }
-        Ok(base_dir)
     }
 
     fn is_installed_dir(path: &Path) -> bool {
-        path.join(".successfully-installed").exists()
+        path.join(INSTALL_MARKER).exists()
+    }
+
+    /// Hidden sibling directory that keeps the previous installation while a new one is running.
+    fn install_backup_dir(runner_dir: &Path) -> PathBuf {
+        let name = runner_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        runner_dir.with_file_name(format!(".{}.install-backup", name))
     }
 
     pub fn is_installed(&self, id: &str) -> bool {
@@ -376,63 +412,7 @@ impl BenchmarkEngine {
     }
 
     pub async fn is_version_installed_async(&self, id: &str, version: &str) -> bool {
-        let ver_dir = match self.get_version_runner_dir(id, version) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if tokio::fs::try_exists(ver_dir.join(".successfully-installed"))
-            .await
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        if !version.is_empty() {
-            let major = version.split('.').next().unwrap_or(version);
-            if let Ok(safe_major) = sanitize_identifier(major) {
-                if let Ok(safe_id) = sanitize_identifier(id) {
-                    let suffixed = self
-                        .get_runners_dir()
-                        .join(format!("{}{}", safe_id, safe_major));
-                    if let Ok(safe_suffixed) =
-                        ensure_path_within(&self.get_runners_dir(), &suffixed)
-                    {
-                        if tokio::fs::try_exists(safe_suffixed.join(".successfully-installed"))
-                            .await
-                            .unwrap_or(false)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        }
-        let base_dir = match self.get_runner_dir(id) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if tokio::fs::try_exists(base_dir.join(".successfully-installed"))
-            .await
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        if let Ok(mut entries) = tokio::fs::read_dir(&base_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let p = entry.path();
-                if let Ok(meta) = entry.metadata().await {
-                    if meta.is_dir()
-                        && tokio::fs::try_exists(p.join(".successfully-installed"))
-                            .await
-                            .unwrap_or(false)
-                        && ensure_path_within(&self.get_runners_dir(), &p).is_ok()
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        matches!(self.find_installed_dir(id, version).await, Ok(Some(_)))
     }
 
     #[tracing::instrument(skip(self))]
@@ -449,38 +429,36 @@ impl BenchmarkEngine {
 
     #[tracing::instrument(skip(self))]
     pub async fn uninstall_version(&self, id: &str, version: &str) -> Result<()> {
-        let runners_dir = self.get_runners_dir();
-
+        // Every path below was validated to stay inside the runners directory.
+        let mut targets = Vec::new();
         if let Ok(ver_dir) = self.get_version_runner_dir(id, version) {
-            if ver_dir.exists() {
-                if let Ok(safe_ver_dir) = ensure_path_within(&runners_dir, &ver_dir) {
-                    let _ = tokio::fs::remove_dir_all(&safe_ver_dir).await;
-                }
-            }
+            targets.push(Self::install_backup_dir(&ver_dir));
+            targets.push(ver_dir);
         }
         if !version.is_empty() {
-            let major = version.split('.').next().unwrap_or(version);
-            if let (Ok(safe_id), Ok(safe_major)) =
-                (sanitize_identifier(id), sanitize_identifier(major))
-            {
-                let suffixed = runners_dir.join(format!("{}{}", safe_id, safe_major));
-                if suffixed.exists() {
-                    if let Ok(safe_suffixed) = ensure_path_within(&runners_dir, &suffixed) {
-                        let _ = tokio::fs::remove_dir_all(&safe_suffixed).await;
-                    }
-                }
-            }
+            targets.extend(self.legacy_major_dir(id, version));
         }
         if let Ok(base_dir) = self.get_runner_dir(id) {
-            if base_dir.exists() {
-                if let Ok(safe_base_dir) = ensure_path_within(&runners_dir, &base_dir) {
-                    if version.is_empty() || Self::is_installed_dir(&safe_base_dir) {
-                        let _ = tokio::fs::remove_dir_all(&safe_base_dir).await;
-                    }
+            if version.is_empty() || Self::is_installed_dir(&base_dir) {
+                targets.push(base_dir);
+            }
+        }
+
+        // Try every target before reporting, so one locked directory does not keep the others.
+        let mut first_error = None;
+        for target in targets {
+            match tokio::fs::remove_dir_all(&target).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    first_error.get_or_insert_with(|| {
+                        anyhow::Error::new(err)
+                            .context(format!("Failed to remove runner directory {:?}", target))
+                    });
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Validates a download command string for basic security and shell injection prevention.
@@ -596,13 +574,14 @@ impl BenchmarkEngine {
         let mut last_tick_at = started_at;
         let mut trailing_cr = false;
         let mut exit_status = None;
+        let mut output_closed = false;
 
         let mut poll_interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
         poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
-                _ = cancel_rx.changed() => {
+                Ok(()) = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         if let Some(pid) = child_pid {
                             kill_process_group(pid);
@@ -619,17 +598,25 @@ impl BenchmarkEngine {
                     }
                 }
                 status_res = child.wait(), if exit_status.is_none() => {
-                    exit_status = status_res.ok();
+                    exit_status = Some(status_res.context("Failed to wait for installation command")?);
+                    if output_closed {
+                        break;
+                    }
                 }
-                maybe_chunk = out_rx.recv() => {
+                maybe_chunk = out_rx.recv(), if !output_closed => {
                     match maybe_chunk {
                         Some(chunk) => {
                             last_child_output = tokio::time::Instant::now();
                             trailing_cr = chunk.ends_with('\r');
                             on_output(chunk);
                         }
+                        // Keep looping until exit: a process may close its output and still be
+                        // working, and it has to stay cancellable in the meantime.
                         None => {
-                            break;
+                            output_closed = true;
+                            if exit_status.is_some() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -638,7 +625,11 @@ impl BenchmarkEngine {
                         continue;
                     };
                     let now = tokio::time::Instant::now();
-                    if now.duration_since(started_at) < tokio::time::Duration::from_secs(2) {
+                    let quiet_secs = now.duration_since(last_child_output).as_secs();
+                    // The command already reports its own progress; do not walk the directory too.
+                    if quiet_secs < 2 {
+                        prev_bytes = None;
+                        last_tick_at = now;
                         continue;
                     }
 
@@ -651,7 +642,6 @@ impl BenchmarkEngine {
                     prev_bytes = Some(bytes);
                     last_tick_at = now;
 
-                    let quiet_secs = now.duration_since(last_child_output).as_secs();
                     let since_hb_secs = now.duration_since(last_heartbeat).as_secs();
                     if (quiet_secs >= 3 && changed) || (quiet_secs >= 8 && since_hb_secs >= 8) {
                         last_heartbeat = now;
@@ -745,9 +735,16 @@ impl BenchmarkEngine {
         let effective_profile = profile.for_version(version);
         let runner_dir = self.get_version_runner_dir(&profile.id, version)?;
 
+        let backup_path = Self::install_backup_dir(&runner_dir);
+        // A leftover backup means an earlier install was interrupted (e.g. by a crash). It holds
+        // the last working copy unless a completed installation exists next to it.
+        if backup_path.exists() && !Self::is_installed_dir(&runner_dir) {
+            let _ = tokio::fs::remove_dir_all(&runner_dir).await;
+            let _ = tokio::fs::rename(&backup_path, &runner_dir).await;
+        }
+
         let mut backup_dir = None;
         if runner_dir.exists() {
-            let backup_path = runner_dir.with_extension("bak");
             let _ = tokio::fs::remove_dir_all(&backup_path).await;
             if tokio::fs::rename(&runner_dir, &backup_path).await.is_ok() {
                 backup_dir = Some(backup_path);
@@ -897,8 +894,6 @@ impl BenchmarkEngine {
             }
 
             if is_run {
-                let extracted_dir = runner_dir.join("extracted");
-                let _ = set_permissions_recursive(&extracted_dir, 0o755).await;
                 if let Ok(mut entries) = tokio::fs::read_dir(&runner_dir).await {
                     while let Ok(Some(entry)) = entries.next_entry().await {
                         let path = entry.path();
@@ -918,7 +913,10 @@ impl BenchmarkEngine {
             let _ = ensure_executable_permissions(&runner_dir).await;
             let adapter = adapters::adapter_for(&effective_profile.id, &effective_profile.name);
             let _ = adapter.prepare_on_install(&runner_dir).await;
-            let _ = tokio::fs::write(runner_dir.join(".successfully-installed"), "").await;
+            // Without the marker the runner would be reported as missing right after "success".
+            tokio::fs::write(runner_dir.join(INSTALL_MARKER), "")
+                .await
+                .context("Failed to write installation marker")?;
             on_output(format!(
                 "[BenchHub] Installation successful: {}\n",
                 effective_profile.name
@@ -970,27 +968,39 @@ impl BenchmarkEngine {
         F: FnMut(String) + Send + 'static,
     {
         self.run_version_custom(
-            profile, version, None, None, cancel_rx, log_path, gpu_mode, on_output,
+            profile,
+            version,
+            RunOverrides::default(),
+            cancel_rx,
+            log_path,
+            gpu_mode,
+            on_output,
         )
         .await
     }
 
     fn extract_score_from_line(regex: &Option<Regex>, line: &str) -> Option<f64> {
-        if let Some(re) = regex {
-            let stripped = strip_ansi_codes(line);
-            if let Some(caps) = re.captures(&stripped).or_else(|| re.captures(line)) {
-                for i in 1..caps.len() {
-                    if let Some(s) = caps.get(i) {
-                        if let Ok(v) = s.as_str().parse::<f64>() {
-                            if v.is_finite() {
-                                return Some(v);
-                            }
-                        }
-                    }
-                }
-            }
+        Self::match_score(regex.as_ref()?, line)
+    }
+
+    /// Returns the first finite number captured by `re` in `line`, ignoring ANSI color codes.
+    fn match_score(re: &Regex, line: &str) -> Option<f64> {
+        let first_number = |caps: regex::Captures<'_>| {
+            caps.iter()
+                .skip(1)
+                .flatten()
+                .filter_map(|m| m.as_str().parse::<f64>().ok())
+                .find(|v| v.is_finite())
+        };
+        // Called for every output line: only plain-text lines are common, so avoid the copy and
+        // the second regex pass unless the line really contains escape sequences.
+        if !line.contains('\x1B') {
+            return re.captures(line).and_then(first_number);
         }
-        None
+        let stripped = strip_ansi_codes(line);
+        re.captures(&stripped)
+            .or_else(|| re.captures(line))
+            .and_then(first_number)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -999,8 +1009,7 @@ impl BenchmarkEngine {
         &self,
         profile: &BenchmarkProfile,
         version: &str,
-        custom_args: Option<&[String]>,
-        timeout_secs: Option<u64>,
+        overrides: RunOverrides,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
         log_path: Option<PathBuf>,
         gpu_mode: GpuMode,
@@ -1009,9 +1018,14 @@ impl BenchmarkEngine {
     where
         F: FnMut(String) + Send + 'static,
     {
+        let RunOverrides {
+            args,
+            env,
+            timeout_secs,
+        } = overrides;
         let mut effective_profile = profile.for_version(version);
-        if let Some(args) = custom_args {
-            effective_profile.run_args = args.to_vec();
+        if let Some(args) = args {
+            effective_profile.run_args = args;
         }
         let adapter =
             adapters::adapter_for_run(&effective_profile.id, &effective_profile.name, version);
@@ -1050,17 +1064,22 @@ impl BenchmarkEngine {
         };
 
         if resolved.work_dir != runner_dir {
-            let _ = ensure_executable_permissions(&resolved.work_dir).await;
             let _ = ensure_gthread_shim(&resolved.work_dir).await;
             let _ = adapter.prepare_runner_dir(&resolved.work_dir).await;
         }
         let _ = ensure_gthread_shim(&runner_dir).await;
 
+        let env_note = if env.is_empty() {
+            String::new()
+        } else {
+            format!(" (Environment: {:?})", env)
+        };
         let header = format!(
-            "[BenchHub] Running: {} {:?} (Directory: {})\n",
+            "[BenchHub] Running: {} {:?} (Directory: {}){}\n",
             resolved.executable,
             effective_profile.run_args,
-            resolved.work_dir.display()
+            resolved.work_dir.display(),
+            env_note
         );
         on_output(header.clone());
 
@@ -1085,6 +1104,15 @@ impl BenchmarkEngine {
             });
         }
 
+        if let Err(err) = adapter
+            .prepare_configured_run(&resolved.work_dir, &env)
+            .await
+        {
+            let err_msg = format!("[BenchHub] ERROR: {}\n", err);
+            log_error(&mut log_file, &err_msg, &mut on_output);
+            return Err(err);
+        }
+
         let mut command = Command::new(&resolved.executable);
         command
             .args(&effective_profile.run_args)
@@ -1092,6 +1120,7 @@ impl BenchmarkEngine {
         command.process_group(0); // Launch in a distinct process group for clean group termination
 
         platform_env::inject_runner_env(&mut command, &resolved.work_dir, gpu_mode).await;
+        command.envs(&env);
         adapter.pre_run_cleanup(&effective_profile, version).await;
         let run_session = match adapter
             .prepare_run_session(&mut command, &effective_profile, version)
@@ -1154,6 +1183,7 @@ impl BenchmarkEngine {
         let mut stopped_by_user = false;
         let mut timed_out = false;
         let mut exit_status = None;
+        let mut output_closed = false;
         let mut trailing_cr = false;
 
         let timeout_fut = async {
@@ -1183,7 +1213,7 @@ impl BenchmarkEngine {
         } else {
             loop {
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
+                    Ok(()) = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
                             stopped_by_user = true;
                             // Kill entire process group
@@ -1224,12 +1254,18 @@ impl BenchmarkEngine {
                         break;
                     }
                     status_res = child.wait(), if exit_status.is_none() => {
-                        exit_status = status_res.ok();
+                        let Ok(status) = status_res else {
+                            break;
+                        };
+                        exit_status = Some(status);
                         if let Some(pid) = child_pid {
                             kill_process_group(pid);
                         }
+                        if output_closed {
+                            break;
+                        }
                     }
-                    maybe_chunk = out_rx.recv() => {
+                    maybe_chunk = out_rx.recv(), if !output_closed => {
                         match maybe_chunk {
                             Some(chunk) => {
                                 record_run_output_chunk(
@@ -1242,9 +1278,13 @@ impl BenchmarkEngine {
                                     &mut on_output,
                                 );
                             }
+                            // Output closed, but the process may keep running (e.g. after it
+                            // detached from its streams); stop and timeout must still apply.
                             None => {
-                                // All stdout and stderr closed
-                                break;
+                                output_closed = true;
+                                if exit_status.is_some() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1324,6 +1364,9 @@ impl BenchmarkEngine {
                 Err(_) => None,
             }
         };
+        adapter
+            .post_run_cleanup(&resolved.work_dir, &effective_profile.run_args)
+            .await;
 
         let finish_msg = if stopped_by_user {
             "[BenchHub] Benchmark process stopped.\n".to_string()
@@ -1372,23 +1415,11 @@ impl BenchmarkEngine {
 
     pub fn extract_score(regex_str: &str, output: &str) -> Option<f64> {
         let re = Regex::new(regex_str).ok()?;
-        let mut score = None;
-        for line in output.lines() {
-            let stripped = strip_ansi_codes(line);
-            if let Some(caps) = re.captures(&stripped).or_else(|| re.captures(line)) {
-                for i in 1..caps.len() {
-                    if let Some(m) = caps.get(i) {
-                        if let Ok(val) = m.as_str().parse::<f64>() {
-                            if val.is_finite() {
-                                score = Some(val);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        score
+        // The final reported value wins, so search from the end.
+        output
+            .lines()
+            .rev()
+            .find_map(|line| Self::match_score(&re, line))
     }
 
     /// Resolves executable path and its CWD using priority checks and recursive auto-discovery

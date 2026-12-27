@@ -9,8 +9,8 @@ use crate::i18n::{t, Language};
 use crate::tauri_bridge;
 use crate::theme::{to_valid_hex_7, ThemeState};
 use benchhub_types::{
-    AppSettings, DEFAULT_TERMINAL_BUFFER_LINES, MAX_TERMINAL_BUFFER_LINES,
-    MIN_TERMINAL_BUFFER_LINES,
+    AppSettings, DEFAULT_ACCENT_COLOR, DEFAULT_CARD_BG, DEFAULT_TERMINAL_BUFFER_LINES,
+    DEFAULT_TEXT_PRIMARY, DEFAULT_WINDOW_BG, MAX_TERMINAL_BUFFER_LINES, MIN_TERMINAL_BUFFER_LINES,
 };
 use leptos::prelude::*;
 
@@ -68,7 +68,7 @@ const THERMAL_TIMEOUT_OPTIONS: &[SelectOption] = &[
 ];
 
 const THEME_MODE_OPTIONS: &[SelectOption] = &[
-    SelectOption::key("system", "theme_system"),
+    SelectOption::key("auto", "theme_system"),
     SelectOption::key("dark", "theme_dark"),
     SelectOption::key("light", "theme_light"),
     SelectOption::key("custom", "theme_custom"),
@@ -134,25 +134,34 @@ pub fn SettingsTab(
     let settings = RwSignal::new(AppSettings::default());
     let buffer_lines_input = RwSignal::new(DEFAULT_TERMINAL_BUFFER_LINES.to_string());
     let saved_notification = RwSignal::new(false);
+    // Saving before the stored settings arrived would overwrite them with defaults.
+    let settings_loaded = RwSignal::new(false);
 
     // Load current settings from the daemon
     leptos::task::spawn_local(async move {
-        if let Ok(loaded) = tauri_bridge::get_settings().await {
-            if loaded.language == "system"
-                || loaded.language == "auto"
-                || loaded.language.is_empty()
-            {
-                apply_system_locale_async(lang);
-            } else {
-                lang.set(Language::from_config(&loaded.language));
+        match tauri_bridge::get_settings().await {
+            Ok(loaded) => {
+                if loaded.language == "system"
+                    || loaded.language == "auto"
+                    || loaded.language.is_empty()
+                {
+                    apply_system_locale_async(lang);
+                } else {
+                    lang.set(Language::from_config(&loaded.language));
+                }
+                theme_state.apply_settings(&loaded.theme);
+                buffer_lines_input.set(loaded.terminal_buffer_lines.to_string());
+                settings.set(loaded);
+                settings_loaded.set(true);
             }
-            theme_state.apply_settings(&loaded.theme);
-            buffer_lines_input.set(loaded.terminal_buffer_lines.to_string());
-            settings.set(loaded);
+            Err(err) => status_toast.set(Some((err, true))),
         }
     });
 
     let on_save = move |_| {
+        if !settings_loaded.get_untracked() {
+            return;
+        }
         let mut s = settings.get_untracked();
         s.theme = theme_state.to_theme_settings();
         s.sanitize();
@@ -181,11 +190,19 @@ pub fn SettingsTab(
         (
             "accent_color_label",
             theme_state.custom_accent_color,
-            "#3584e4",
+            DEFAULT_ACCENT_COLOR,
         ),
-        ("window_bg_label", theme_state.custom_window_bg, "#242424"),
-        ("card_bg_label", theme_state.custom_card_bg, "#303030"),
-        ("text_color_label", theme_state.custom_text_color, "#ffffff"),
+        (
+            "window_bg_label",
+            theme_state.custom_window_bg,
+            DEFAULT_WINDOW_BG,
+        ),
+        ("card_bg_label", theme_state.custom_card_bg, DEFAULT_CARD_BG),
+        (
+            "text_color_label",
+            theme_state.custom_text_color,
+            DEFAULT_TEXT_PRIMARY,
+        ),
     ];
 
     view! {
@@ -208,7 +225,11 @@ pub fn SettingsTab(
                             view! { <span></span> }.into_any()
                         }
                     }}
-                    <button class="btn btn-primary" on:click=on_save>
+                    <button
+                        class="btn btn-primary"
+                        disabled=move || !settings_loaded.get()
+                        on:click=on_save
+                    >
                         <Icon kind=IconKind::Save size=15 />
                         <span>{move || t(lang.get(), "save_settings_btn")}</span>
                     </button>

@@ -51,28 +51,11 @@ impl BenchmarkAdapter for FurmarkAdapter {
         }
     }
 
-    fn apply_duration_override(
-        &self,
-        profile: &BenchmarkProfile,
-        version: &str,
-        custom_args: Option<&[String]>,
-        duration_secs_override: Option<u64>,
-    ) -> Option<Vec<String>> {
-        let Some(secs) = duration_secs_override.filter(|&d| d > 0) else {
-            return custom_args.map(|args| args.to_vec());
-        };
-
-        let mut args = match custom_args {
-            Some(args) => args.to_vec(),
-            None => profile.for_version(version).run_args,
-        };
-
+    fn apply_duration_override(&self, args: &mut Vec<String>, secs: u64) {
         if !args.iter().any(|a| a == "--max-time") {
             args.push("--max-time".to_string());
             args.push(secs.to_string());
         }
-
-        Some(args)
     }
 
     fn collect_fallback_output_with_context<'a>(

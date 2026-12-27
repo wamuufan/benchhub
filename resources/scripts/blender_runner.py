@@ -65,6 +65,7 @@ def parse_benchmark_args(args, env):
     device_type = "CPU"
     explicit_device_type = False
     blender_version = None
+    threads = None
 
     i = 0
     while i < len(args):
@@ -78,10 +79,26 @@ def parse_benchmark_args(args, env):
         elif arg == "--blender-version" and i + 1 < len(args):
             blender_version = args[i + 1]
             i += 1
+        elif arg == "--threads" and i + 1 < len(args):
+            threads = args[i + 1]
+            i += 1
         i += 1
 
     final_device = resolve_device_type(explicit_device_type, device_type, env)
-    return scene_name, final_device, blender_version
+    return scene_name, final_device, blender_version, threads
+
+
+def download_scene(scene_name, blender_version, search_dirs):
+    """Downloads a scene that was not part of the installation using the original launcher."""
+    launcher = find_file([os.path.join(d, "benchmark-launcher-cli-orig") for d in search_dirs])
+    if not launcher or not blender_version:
+        return
+    print(f"[BenchHub Blender] Downloading scene '{scene_name}'...")
+    sys.stdout.flush()
+    subprocess.run(
+        [launcher, "scenes", "download", scene_name, "--blender-version", blender_version],
+        check=False,
+    )
 
 
 def main():
@@ -109,7 +126,7 @@ def main():
     cwd = os.getcwd()
     script_dir = os.path.dirname(os.path.abspath(__file__))
 
-    scene_name, device_type, blender_version = parse_benchmark_args(args, os.environ)
+    scene_name, device_type, blender_version, threads = parse_benchmark_args(args, os.environ)
 
     # 1. Locate Blender executable
     search_dirs = [cwd, script_dir]
@@ -135,6 +152,9 @@ def main():
         scene_patterns.append(os.path.join(h, f".local/share/benchhub/runners/blender/*/*/{scene_name}/main.blend"))
 
     scene_blend = find_file(scene_patterns)
+    if not scene_blend:
+        download_scene(scene_name, blender_version, search_dirs)
+        scene_blend = find_file(scene_patterns)
     if not scene_blend or not os.path.isfile(scene_blend):
         print(f"ERROR: Blender scene '{scene_name}' could not be found.", file=sys.stderr)
         sys.exit(1)
@@ -164,6 +184,7 @@ def main():
         "--debug-cycles",
         "--enable-autoexec",
         "--engine", "CYCLES",
+        *(["--threads", threads] if threads else []),
         scene_blend,
         "--python", script_main,
         "--log", "render",
@@ -181,6 +202,7 @@ def main():
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1
     )
 
@@ -189,6 +211,7 @@ def main():
     avg_time_per_sample = None
     render_time_no_sync = None
     peak_mem = None
+    device_missing = False
 
     re_samples = re.compile(r"Rendered\s+(\d+)\s+samples\s+in\s+([0-9.]+)\s+seconds")
     re_avg = re.compile(r"Average\s+time\s+per\s+sample:\s+([0-9.]+)\s+seconds")
@@ -198,6 +221,9 @@ def main():
     for line in iter(proc.stdout.readline, ''):
         print(line, end='')
         sys.stdout.flush()
+
+        if "No matching device of type" in line:
+            device_missing = True
 
         m = re_samples.search(line)
         if m:
@@ -244,7 +270,13 @@ def main():
         print(json.dumps(result, indent=2))
         sys.stdout.flush()
     else:
-        print("[BenchHub Blender] WARNING: Could not parse samples_per_minute from Cycles output.", file=sys.stderr)
+        # Blender exits with 0 even when its Python script failed, e.g. for a missing device type.
+        if device_missing:
+            message = f"This system has no usable {device_type} device. Choose another render device."
+        else:
+            message = "Blender finished without reporting a render result."
+        print(f"[BenchHub Blender] ERROR: {message}", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

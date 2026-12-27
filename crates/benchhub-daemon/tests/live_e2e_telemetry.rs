@@ -2,8 +2,8 @@ use benchhub_core::db::Db;
 use benchhub_core::telemetry;
 use benchhub_daemon::{load_daemon_profiles, DaemonRuntime};
 use benchhub_types::{
-    AppSettings, DaemonPayload, DaemonRequest, GpuMode, HistorySortOrder, QueueItem,
-    RunBenchmarkParams, RunResult,
+    AppSettings, BenchmarkConfig, DaemonPayload, DaemonRequest, GpuMode, HistorySortOrder,
+    QueueItem, RunBenchmarkParams, RunResult,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -313,18 +313,16 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "cray".to_string(),
                 version: "720p".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             },
         ),
         (
-            "cray_1080p_custom_args",
-            "custom_args='-i sphfract -s 640x480 -r 4', GpuMode::Auto",
+            "cray_1080p_custom",
+            "resolution=640x480, rays=4, GpuMode::Auto",
             RunBenchmarkParams {
                 id: "cray".to_string(),
                 version: "1080p".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: Some("-i sphfract -s 640x480 -r 4".to_string()),
                 duration_secs_override: None,
             },
         ),
@@ -335,7 +333,6 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "stream".to_string(),
                 version: "Compact".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             },
         ),
@@ -346,7 +343,6 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "stream".to_string(),
                 version: "Standard".to_string(),
                 gpu_mode: GpuMode::Integrated,
-                custom_args: None,
                 duration_secs_override: None,
             },
         ),
@@ -357,18 +353,16 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "7zip".to_string(),
                 version: "24.08".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             },
         ),
         (
             "7zip_custom_2threads",
-            "custom_args='b -mmt=2', GpuMode::Auto",
+            "threads=2, GpuMode::Auto",
             RunBenchmarkParams {
                 id: "7zip".to_string(),
                 version: "24.08".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: Some("b -mmt=2".to_string()),
                 duration_secs_override: None,
             },
         ),
@@ -379,7 +373,6 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "ycruncher".to_string(),
                 version: "25M".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             },
         ),
@@ -390,7 +383,6 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "fio".to_string(),
                 version: "Seq-Read".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: Some(3),
             },
         ),
@@ -401,13 +393,31 @@ async fn live_e2e_telemetry_and_benchmarks() {
                 id: "fio".to_string(),
                 version: "Rand-Read-4K".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: Some(3),
             },
         ),
     ];
 
     for (label, settings_desc, params) in cases {
+        let options: &[(&str, &str)] = match label {
+            "cray_1080p_custom" => &[("resolution", "640x480"), ("rays", "4")],
+            "7zip_custom_2threads" => &[("threads", "2")],
+            _ => &[],
+        };
+        let resp = runtime
+            .handle_request(DaemonRequest::SetBenchmarkConfig {
+                id: params.id.clone(),
+                version: params.version.clone(),
+                config: BenchmarkConfig {
+                    options: options
+                        .iter()
+                        .map(|(id, value)| (id.to_string(), value.to_string()))
+                        .collect(),
+                    extra_args: String::new(),
+                },
+            })
+            .await;
+        assert!(resp.ok, "{} settings failed: {:?}", label, resp.error);
         let resp = runtime
             .handle_request(DaemonRequest::RunBenchmark(params))
             .await;
@@ -462,14 +472,12 @@ async fn live_e2e_telemetry_and_benchmarks() {
         id: "cray".to_string(),
         version: "720p".to_string(),
         gpu_mode: GpuMode::Integrated,
-        custom_args: None,
         duration_secs_override: None,
     };
     let q2 = QueueItem {
         id: "stream".to_string(),
         version: "Compact".to_string(),
         gpu_mode: GpuMode::Integrated,
-        custom_args: None,
         duration_secs_override: None,
     };
     assert!(

@@ -10,6 +10,37 @@ score_regex = "(?:Single-Core|Multi-Core|Compute|OpenCL|Vulkan) Score\\s+(\\d+)"
 score_unit = "Points"
 default_version = "7.0.0"
 
+args_template = ["{test}", "{gpu_platform}", "{gpu_device}", "{extra}", "--upload"]
+
+[[options]]
+id = "test"
+label = "Test"
+help = "The result is uploaded to Geekbench Browser because the free edition only shows the score there."
+choices = [
+    { value = "", label = "CPU (single-core and multi-core)" },
+    { value = "Vulkan", label = "GPU compute (Vulkan)" },
+    { value = "OpenCL", label = "GPU compute (OpenCL)" },
+]
+args = ["--gpu", "{value}"]
+
+[[options]]
+id = "gpu_device"
+label = "GPU device index"
+kind = "number"
+min = 0
+max = 15
+when = { test = ["Vulkan", "OpenCL"] }
+args = ["--gpu-device-id", "{value}"]
+
+[[options]]
+id = "gpu_platform"
+label = "OpenCL platform index"
+kind = "number"
+min = 0
+max = 15
+when = { test = ["OpenCL"] }
+args = ["--gpu-platform-id", "{value}"]
+
 [[versions]]
 version = "7.0.0"
 download_size = "~375 MB"

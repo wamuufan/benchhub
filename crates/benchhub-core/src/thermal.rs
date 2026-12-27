@@ -15,12 +15,7 @@ impl std::str::FromStr for ThermalConditioningMode {
     type Err = std::convert::Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s.to_lowercase().as_str() {
-            "cooldown" => Self::Cooldown,
-            "warmup" => Self::Warmup,
-            "smart" => Self::Smart,
-            _ => Self::Off,
-        })
+        Ok(Self::parse_mode(s))
     }
 }
 
@@ -40,10 +35,39 @@ impl ThermalConditioningMode {
 pub async fn run_thermal_conditioning<F, S>(
     settings: &AppSettings,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    on_log: F,
+    on_status: S,
+) -> bool
+where
+    F: FnMut(String) + Send,
+    S: FnMut(String) + Send,
+{
+    if ThermalConditioningMode::parse_mode(&settings.thermal_mode) == ThermalConditioningMode::Off {
+        return true;
+    }
+    let probe = crate::telemetry::CpuTempProbe::discover();
+    run_thermal_conditioning_with_sensor(
+        settings,
+        cancel_rx,
+        move || probe.read(),
+        on_log,
+        on_status,
+    )
+    .await
+}
+
+/// Same as [`run_thermal_conditioning`], but reads the CPU temperature (°C) through `read_temp`.
+/// Conditioning is skipped when `read_temp` reports that no sensor is available, because neither
+/// target could ever be confirmed and the wait would only burn time and power.
+pub async fn run_thermal_conditioning_with_sensor<T, F, S>(
+    settings: &AppSettings,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    read_temp: T,
     mut on_log: F,
     mut on_status: S,
 ) -> bool
 where
+    T: Fn() -> Option<f32> + Send,
     F: FnMut(String) + Send,
     S: FnMut(String) + Send,
 {
@@ -56,16 +80,21 @@ where
     let warmup_target = settings.thermal_warmup_temp as f32;
     let max_timeout = settings.thermal_timeout_secs as u64;
 
-    let get_temp = || -> f32 {
-        let t = crate::telemetry::get_instant_cpu_temp();
-        if t > 0.0 {
-            t
-        } else {
-            45.0 // fallback default if no hardware sensor is accessible
-        }
+    let Some(initial_temp) = read_temp() else {
+        on_log(
+            "[BenchHub] WARNING: No CPU temperature sensor found; skipping thermal conditioning\n"
+                .to_string(),
+        );
+        return true;
     };
-
-    let initial_temp = get_temp();
+    // Keep the last valid reading if the sensor briefly fails while waiting.
+    let mut last_temp = initial_temp;
+    let mut get_temp = move || {
+        if let Some(temp) = read_temp() {
+            last_temp = temp;
+        }
+        last_temp
+    };
 
     // Determine actual conditioning mode to execute
     let active_mode = match mode {
@@ -121,7 +150,7 @@ where
                 }
 
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
+                    Ok(()) = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
                             on_log("\n[BenchHub] Cooldown cancelled by user.\n".to_string());
                             return false;
@@ -212,7 +241,7 @@ where
                 }
 
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
+                    Ok(()) = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
                             on_log("\n[BenchHub] Warmup cancelled by user.\n".to_string());
                             success = false;

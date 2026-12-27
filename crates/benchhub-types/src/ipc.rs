@@ -1,6 +1,6 @@
 use crate::{
-    AppSettings, BenchmarkProfile, GpuMode, HistorySortOrder, RunComparisonDiff, RunResult,
-    TelemetryData,
+    AppSettings, BenchmarkConfig, BenchmarkProfile, GpuMode, HistorySortOrder, RunComparisonDiff,
+    RunResult, TelemetryData,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -14,8 +14,6 @@ pub struct QueueItem {
     pub id: String,
     pub version: String,
     pub gpu_mode: GpuMode,
-    #[serde(default)]
-    pub custom_args: Option<String>,
     #[serde(default)]
     pub duration_secs_override: Option<u64>,
 }
@@ -44,8 +42,6 @@ pub struct RunBenchmarkParams {
     pub id: String,
     pub version: String,
     pub gpu_mode: GpuMode,
-    #[serde(default)]
-    pub custom_args: Option<String>,
     #[serde(default)]
     pub duration_secs_override: Option<u64>,
 }
@@ -91,7 +87,11 @@ pub enum DaemonNotification {
     },
 }
 
-/// Full daemon runtime snapshot synchronized to newly attached clients and on state transitions.
+/// Daemon runtime snapshot synchronized to newly attached clients and on state transitions.
+///
+/// `recent_terminal_logs` is only populated for `GetStateSnapshot`, the initial subscription event,
+/// and lag resynchronization. Routine `StateChanged` broadcasts leave it empty because clients
+/// already receive the same text through `TerminalLog` events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DaemonStateSnapshot {
@@ -104,7 +104,6 @@ pub struct DaemonStateSnapshot {
     pub settings: AppSettings,
 }
 
-/// Client-to-daemon JSON RPC requests over Unix domain socket.
 /// Runtime metadata returned by `DaemonRequest::GetDaemonInfo` so desktop
 /// clients can detect stale or replaced `benchhubd` binaries cleanly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +122,7 @@ pub struct DaemonInfo {
     pub has_active_task: bool,
 }
 
+/// Client-to-daemon JSON RPC requests over Unix domain socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -163,6 +163,12 @@ pub enum DaemonRequest {
     },
     GetSettings,
     SaveSettings(AppSettings),
+    /// Stores the settings of one benchmark version; an empty config restores the defaults.
+    SetBenchmarkConfig {
+        id: String,
+        version: String,
+        config: BenchmarkConfig,
+    },
     GetFilteredHistory {
         search: String,
         category: String,
@@ -221,6 +227,59 @@ pub enum DaemonRequest {
     GetSystemInfoSummary,
     /// Updates whether the GUI Monitor tab is actively visible.
     SetMonitorActive(bool),
+}
+
+impl DaemonRequest {
+    /// Returns `true` when sending the request a second time has no additional side effect, so a
+    /// client may transparently retry it after losing the connection before a response arrived.
+    pub fn is_replay_safe(&self) -> bool {
+        match self {
+            Self::Ping
+            | Self::GetDaemonInfo
+            | Self::ClearTerminalLogs
+            | Self::SubscribeEvents
+            | Self::GetStateSnapshot
+            | Self::GetCatalog
+            | Self::GetInstalledMap
+            | Self::IsVersionInstalled { .. }
+            | Self::ClearQueue
+            | Self::SetQueue(_)
+            | Self::GetQueue
+            | Self::GetEulaText { .. }
+            | Self::GetSettings
+            | Self::SaveSettings(_)
+            | Self::SetBenchmarkConfig { .. }
+            | Self::GetFilteredHistory { .. }
+            | Self::GetRunById { .. }
+            | Self::UpdateRunScore { .. }
+            | Self::GetRunLog { .. }
+            | Self::GetRunsByIds { .. }
+            | Self::CompareRuns { .. }
+            | Self::GetMethodologyChildren { .. }
+            | Self::GetDistinctGroups
+            | Self::GetHardwareCapabilities
+            | Self::GetPowerProfile
+            | Self::GetSystemInfoSummary
+            | Self::SetMonitorActive(_) => true,
+            Self::Shutdown
+            | Self::InstallBenchmark { .. }
+            | Self::UninstallBenchmark { .. }
+            | Self::RunBenchmark(_)
+            | Self::CancelActiveRun
+            | Self::EnqueueItem(_)
+            | Self::RemoveQueueItem { .. }
+            | Self::RunQueue
+            | Self::DeleteHistory { .. }
+            | Self::ClearHistory
+            | Self::CreateMethodology { .. }
+            | Self::SetRunsGroup { .. }
+            | Self::RemoveRunsFromGroup { .. }
+            | Self::DeleteGroup { .. }
+            | Self::RenameGroup { .. }
+            | Self::ExportHistoryCsv
+            | Self::ExportComparisonPng { .. } => false,
+        }
+    }
 }
 
 /// Strongly-typed response payloads returned by the daemon.

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::Emitter;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -168,6 +169,25 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(n)
 }
 
+/// Longest time a healthy daemon may take to answer a ping, even under full benchmark load.
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reason why a request got no usable response.
+#[derive(Debug)]
+enum SendError {
+    /// The daemon never received the complete request, so it cannot have acted on it.
+    NotDelivered(String),
+    /// The connection broke after delivery; the daemon may already have executed the request.
+    ResponseLost(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotDelivered(reason) | Self::ResponseLost(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
 /// Asynchronous IPC client managing daemon auto-launch, RPC calls, and live event forwarding.
 pub struct DaemonClient {
     socket_path: PathBuf,
@@ -192,53 +212,62 @@ impl DaemonClient {
         &self.socket_path
     }
 
-    async fn send_once(&self, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    async fn send_once(&self, req: &DaemonRequest) -> Result<DaemonResponse, SendError> {
+        let not_delivered =
+            |what: &str, e: String| SendError::NotDelivered(format!("{}: {}", what, e));
         let stream = UnixStream::connect(&self.socket_path)
             .await
-            .map_err(|e| format!("Failed to connect to benchhubd: {}", e))?;
+            .map_err(|e| not_delivered("Failed to connect to benchhubd", e.to_string()))?;
 
         let (read_half, mut write_half) = stream.into_split();
         let encoded = serde_json::to_string(req)
-            .map_err(|e| format!("Failed to serialize daemon request: {}", e))?
+            .map_err(|e| not_delivered("Failed to serialize daemon request", e.to_string()))?
             + "\n";
 
+        // The daemon only acts on complete, newline-terminated frames.
         write_half
             .write_all(encoded.as_bytes())
             .await
-            .map_err(|e| format!("Failed to write to daemon socket: {}", e))?;
-        write_half
-            .flush()
-            .await
-            .map_err(|e| format!("Failed to flush daemon socket: {}", e))?;
+            .map_err(|e| not_delivered("Failed to write to daemon socket", e.to_string()))?;
 
         let mut reader = BufReader::new(read_half);
         let mut raw_buf = Vec::new();
         let mut line = String::new();
         let n = read_bounded_line(&mut reader, &mut raw_buf, &mut line, MAX_IPC_FRAME_BYTES)
             .await
-            .map_err(|e| format!("Failed to read response from daemon socket: {}", e))?;
+            .map_err(|e| {
+                SendError::ResponseLost(format!(
+                    "Failed to read response from daemon socket: {}",
+                    e
+                ))
+            })?;
         if n == 0 {
-            return Err("Daemon closed IPC connection unexpectedly".to_string());
+            return Err(SendError::ResponseLost(
+                "Daemon closed IPC connection unexpectedly".to_string(),
+            ));
         }
 
         serde_json::from_str::<DaemonResponse>(&line)
-            .map_err(|e| format!("Malformed daemon response JSON: {}", e))
+            .map_err(|e| SendError::ResponseLost(format!("Malformed daemon response JSON: {}", e)))
     }
 
     async fn send_once_timeout(
         &self,
         req: &DaemonRequest,
-        timeout: std::time::Duration,
-    ) -> Result<DaemonResponse, String> {
-        match tokio::time::timeout(timeout, self.send_once(req)).await {
-            Ok(res) => res,
-            Err(_) => Err("Timed out waiting for benchhubd response".to_string()),
-        }
+        timeout: Duration,
+    ) -> Result<DaemonResponse, SendError> {
+        tokio::time::timeout(timeout, self.send_once(req))
+            .await
+            .unwrap_or_else(|_| {
+                Err(SendError::ResponseLost(
+                    "Timed out waiting for benchhubd response".to_string(),
+                ))
+            })
     }
 
     async fn ping_once(&self) -> bool {
         matches!(
-            self.send_once(&DaemonRequest::Ping).await,
+            self.send_once_timeout(&DaemonRequest::Ping, PING_TIMEOUT).await,
             Ok(resp) if resp.ok && matches!(resp.payload, Some(DaemonPayload::Pong))
         )
     }
@@ -372,22 +401,12 @@ impl DaemonClient {
             return Ok(());
         }
 
-        if let Some(parent) = self.socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
-            }
-        }
-
-        let mut cmd = std::process::Command::new(&daemon_bin);
+        // Tokio reaps the dropped child in the background, so replaced daemons leave no zombies.
+        // Its warnings and errors go to the desktop shell's stderr (terminal or user journal).
+        let mut cmd = tokio::process::Command::new(&daemon_bin);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .env("BENCHHUB_PARENT_PID", std::process::id().to_string());
 
         if !self.socket_path.as_os_str().is_empty() {
@@ -395,12 +414,9 @@ impl DaemonClient {
         }
 
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        cmd.process_group(0);
 
-        cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "Failed to launch background daemon '{}': {}",
                 daemon_bin.display(),
@@ -412,11 +428,17 @@ impl DaemonClient {
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err("Desktop client is shutting down".to_string());
             }
+            // Checked before the ping: an exited daemon can never become ready, unless it left
+            // because another instance already serves the socket.
+            let exited = child.try_wait().ok().flatten();
             if self.ping_once().await {
                 self.verified.store(true, Ordering::Release);
                 return Ok(());
             }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            if let Some(status) = exited {
+                return Err(format!("benchhubd exited during startup ({})", status));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
         Err(format!(
@@ -518,10 +540,15 @@ impl DaemonClient {
         }
         let resp = match self.send_once(req).await {
             Ok(r) => r,
-            Err(_) => {
+            Err(err) => {
                 self.verified.store(false, Ordering::Release);
+                // Repeating a delivered action could, for example, silently restart a benchmark
+                // that crashed the daemon.
+                if matches!(err, SendError::ResponseLost(_)) && !req.is_replay_safe() {
+                    return Err(err.to_string());
+                }
                 self.ensure_daemon().await?;
-                self.send_once(req).await?
+                self.send_once(req).await.map_err(|e| e.to_string())?
             }
         };
         resp.into_result()
@@ -654,6 +681,55 @@ impl DaemonClient {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    /// Accepts requests, never answers non-ping ones, and records what was received.
+    fn spawn_silent_server(listener: UnixListener) -> Arc<Mutex<Vec<DaemonRequest>>> {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut line = String::new();
+                let mut reader = BufReader::new(read_half);
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: DaemonRequest = serde_json::from_str(line.trim()).unwrap();
+                if matches!(req, DaemonRequest::Ping) {
+                    let resp = DaemonResponse::ok(DaemonPayload::Pong);
+                    let encoded = serde_json::to_string(&resp).unwrap() + "\n";
+                    let _ = write_half.write_all(encoded.as_bytes()).await;
+                } else {
+                    log.lock().await.push(req);
+                }
+            }
+        });
+        received
+    }
+
+    #[tokio::test]
+    async fn lost_responses_are_only_retried_for_replay_safe_requests() {
+        let dir = std::env::temp_dir().join(format!("benchhub-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("benchhubd.sock");
+        let _ = std::fs::remove_file(&sock);
+        let received = spawn_silent_server(UnixListener::bind(&sock).unwrap());
+
+        let client = DaemonClient::new(sock);
+        client.verified.store(true, Ordering::Release);
+        client.call(&DaemonRequest::RunQueue).await.unwrap_err();
+        assert_eq!(*received.lock().await, vec![DaemonRequest::RunQueue]);
+
+        received.lock().await.clear();
+        // Reconnecting would inspect the daemon binary, so only the send path is exercised here.
+        assert!(DaemonRequest::GetQueue.is_replay_safe());
+        let err = client.send_once(&DaemonRequest::GetQueue).await;
+        assert!(matches!(err, Err(SendError::ResponseLost(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let offline = client.send_once(&DaemonRequest::RunQueue).await;
+        assert!(matches!(offline, Err(SendError::NotDelivered(_))));
+    }
 
     #[tokio::test]
     async fn shutdown_daemon_sends_shutdown_and_blocks_further_spawns() {

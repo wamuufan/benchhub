@@ -66,7 +66,7 @@ done
 
 if [[ "${SKIP_DEPS}" -eq 0 ]]; then
     if [[ -f /etc/os-release ]] && grep -qE '^ID="?opensuse-tumbleweed"?$' /etc/os-release; then
-        REQUIRED_PKGS=(libwebkit2gtk-4_1-0 libayatana-appindicator3-1 curl tar xz unzip)
+        REQUIRED_PKGS=(libwebkit2gtk-4_1-0 libayatana-appindicator3-1 wget tar gzip xz)
         MISSING_PKGS=()
         for pkg in "${REQUIRED_PKGS[@]}"; do
             if ! rpm -q "${pkg}" >/dev/null 2>&1; then

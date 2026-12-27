@@ -1,6 +1,7 @@
 mod app;
 mod components;
 mod i18n;
+mod option_i18n;
 mod tauri_bridge;
 mod theme;
 

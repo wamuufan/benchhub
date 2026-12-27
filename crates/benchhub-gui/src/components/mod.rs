@@ -1,3 +1,4 @@
+pub mod config_modal;
 pub mod history_tab;
 pub mod icons;
 pub mod modals;
@@ -7,6 +8,7 @@ pub mod profile_catalog;
 pub mod settings_tab;
 pub mod shared;
 
+pub use config_modal::{BenchmarkConfigModal, ConfigTarget};
 pub use history_tab::HistoryTab;
 pub use modals::*;
 pub use monitor_tab::MonitorTab;
@@ -24,6 +26,16 @@ use leptos::prelude::*;
 use nav_header::AppTab;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::{JsCast, JsValue};
+
+/// Updates `signal` only when `value` differs, so unchanged daemon state triggers no re-render.
+pub fn set_if_changed<T>(signal: RwSignal<T>, value: T)
+where
+    T: PartialEq + Send + Sync + 'static,
+{
+    if signal.with_untracked(|current| *current != value) {
+        signal.set(value);
+    }
+}
 
 /// Detects the desktop locale asynchronously via Tauri and updates `lang`.
 pub fn apply_system_locale_async(lang: RwSignal<Language>) {
@@ -104,24 +116,18 @@ pub fn is_profile_version_installed(
     by_id.get(id).copied().unwrap_or(false)
 }
 
-/// Constructs a `QueueItem` from current card version, GPU mode, custom args, and optional duration.
+/// Constructs a `QueueItem` from current card version, GPU mode, and optional duration.
 pub fn build_queue_item(
     bench_id: String,
     versions: &HashMap<String, String>,
     gpu_mode: GpuMode,
-    custom_args_map: &HashMap<String, String>,
     duration_secs_override: Option<u64>,
 ) -> QueueItem {
     let version = versions.get(&bench_id).cloned().unwrap_or_default();
-    let custom_args = custom_args_map
-        .get(&bench_id)
-        .cloned()
-        .filter(|s| !s.trim().is_empty());
     QueueItem {
         id: bench_id,
         version,
         gpu_mode,
-        custom_args,
         duration_secs_override,
     }
 }
@@ -132,7 +138,6 @@ pub fn toggle_queue_selection(
     visible_installed: &[String],
     versions: &HashMap<String, String>,
     gpu_mode: GpuMode,
-    custom_args_map: &HashMap<String, String>,
     duration_secs_override: Option<u64>,
 ) -> bool {
     if visible_installed.is_empty() {
@@ -151,7 +156,6 @@ pub fn toggle_queue_selection(
                     id.clone(),
                     versions,
                     gpu_mode,
-                    custom_args_map,
                     duration_secs_override,
                 ));
             }
@@ -189,6 +193,24 @@ pub fn sync_queued_item_version(
     changed
 }
 
+/// Advances a tab-owned request counter and returns the new value.
+///
+/// Requests outlive the tab that started them, and reading a signal of a closed tab panics (which
+/// would take the whole UI down). A closed tab therefore yields a number that never matches.
+fn next_request_seq(counter: RwSignal<u64>) -> u64 {
+    let seq = counter
+        .try_get_untracked()
+        .unwrap_or_default()
+        .wrapping_add(1);
+    counter.set(seq);
+    seq
+}
+
+/// Returns `true` while the owning tab is open and no newer request has been started.
+fn is_latest_request(counter: RwSignal<u64>, seq: u64) -> bool {
+    counter.try_get_untracked() == Some(seq)
+}
+
 /// Optimistically updates `queue_items` and syncs with the daemon using a latest-wins sequence guard.
 pub fn dispatch_queue_update(
     new_queue: Vec<QueueItem>,
@@ -196,13 +218,12 @@ pub fn dispatch_queue_update(
     queue_sync_seq: RwSignal<u64>,
     status_toast: RwSignal<Option<(String, bool)>>,
 ) {
-    let seq = queue_sync_seq.get_untracked().wrapping_add(1);
-    queue_sync_seq.set(seq);
+    let seq = next_request_seq(queue_sync_seq);
     queue_items.set(new_queue.clone());
     leptos::task::spawn_local(async move {
         match tauri_bridge::set_queue(&new_queue).await {
             Ok(confirmed) => {
-                if queue_sync_seq.get_untracked() == seq {
+                if is_latest_request(queue_sync_seq, seq) {
                     queue_items.set(confirmed);
                 }
             }
@@ -217,13 +238,12 @@ pub fn dispatch_clear_queue(
     queue_sync_seq: RwSignal<u64>,
     status_toast: RwSignal<Option<(String, bool)>>,
 ) {
-    let seq = queue_sync_seq.get_untracked().wrapping_add(1);
-    queue_sync_seq.set(seq);
+    let seq = next_request_seq(queue_sync_seq);
     queue_items.set(Vec::new());
     leptos::task::spawn_local(async move {
         match tauri_bridge::clear_queue().await {
             Ok(updated) => {
-                if queue_sync_seq.get_untracked() == seq {
+                if is_latest_request(queue_sync_seq, seq) {
                     queue_items.set(updated);
                 }
             }
@@ -245,6 +265,17 @@ pub fn dispatch_run_queue(
     });
 }
 
+/// Stores the selected GPU mode in the daemon settings so it survives restarts and the Monitor
+/// tab samples the same GPU that benchmarks will run on.
+async fn persist_gpu_mode(mode: GpuMode) -> Result<(), String> {
+    let mut settings = tauri_bridge::get_settings().await?;
+    if settings.selected_gpu_mode == mode {
+        return Ok(());
+    }
+    settings.selected_gpu_mode = mode;
+    tauri_bridge::save_settings(&settings).await
+}
+
 /// Parses the GPU selector option value and updates `selected_gpu_mode` plus any queued items.
 pub fn apply_gpu_mode_change(
     val: &str,
@@ -260,6 +291,7 @@ pub fn apply_gpu_mode_change(
         _ => GpuMode::NvidiaDgpu,
     };
     selected_gpu_mode.set(mode);
+    spawn_toast_listener(status_toast, persist_gpu_mode(mode));
     if !is_queue_running.get_untracked() {
         let mut updated = queue_items.get_untracked();
         let mut changed = false;
@@ -328,7 +360,8 @@ pub fn is_escape_shortcut(ev: &web_sys::KeyboardEvent) -> bool {
 pub fn scroll_terminal_to_bottom(terminal_ref: NodeRef<leptos::html::Div>) {
     leptos::task::spawn_local(async move {
         crate::theme::sleep_ms(0).await;
-        if let Some(el) = terminal_ref.get_untracked() {
+        // The tab owning the terminal may have been closed in the meantime.
+        if let Some(el) = terminal_ref.try_get_untracked().flatten() {
             el.set_scroll_top(el.scroll_height());
         }
     });
@@ -398,19 +431,16 @@ mod tests {
             id: "7zip".to_string(),
             version: "24.08".to_string(),
             gpu_mode: GpuMode::NvidiaDgpu,
-            custom_args: None,
             duration_secs_override: None,
         }];
         let mut versions = HashMap::new();
         versions.insert("furmark".to_string(), "vulkan".to_string());
-        let args = HashMap::new();
 
         assert!(toggle_queue_selection(
             &mut queue,
             &["furmark".to_string()],
             &versions,
             GpuMode::NvidiaDgpu,
-            &args,
             Some(900),
         ));
         assert_eq!(queue.len(), 2);
@@ -422,7 +452,6 @@ mod tests {
             &["furmark".to_string()],
             &versions,
             GpuMode::NvidiaDgpu,
-            &args,
             Some(900),
         ));
         assert_eq!(queue.len(), 1);
@@ -436,14 +465,12 @@ mod tests {
                 id: "7zip".to_string(),
                 version: "24.08".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             },
             QueueItem {
                 id: "furmark".to_string(),
                 version: "vulkan".to_string(),
                 gpu_mode: GpuMode::NvidiaDgpu,
-                custom_args: None,
                 duration_secs_override: Some(300),
             },
         ];

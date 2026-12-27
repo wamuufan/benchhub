@@ -155,6 +155,91 @@ async fn test_blender_runner_preserves_cpu_device_and_prefers_matching_version()
 }
 
 #[tokio::test]
+async fn test_blender_runner_downloads_missing_scene_and_passes_threads() {
+    use std::os::unix::fs::PermissionsExt;
+    let write_script = |path: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    let dir = tempdir().expect("Failed to create tempdir");
+    let runner_dir = dir.path();
+    // Prevent ensure_blender_runner from symlinking host ~/.cache into tempdir.
+    for sub in ["blender-versions", "scenes", "benchmark-scripts"] {
+        std::fs::create_dir_all(runner_dir.join(sub)).unwrap();
+    }
+    ensure_blender_runner(runner_dir).await.unwrap();
+    write_script(
+        &runner_dir.join("blender-4.2.0/blender"),
+        "#!/bin/sh\necho \"ARGS=$*\"\necho \"Rendered 60 samples in 60.0 seconds\"\n",
+    );
+    std::fs::write(runner_dir.join("main.py"), "").unwrap();
+    // Stands in for the original launcher, which stores scenes in the user's cache.
+    write_script(
+        &runner_dir.join("benchmark-launcher-cli-orig"),
+        "#!/bin/sh\n[ \"$*\" = \"scenes download classroom --blender-version 4.2.0\" ] || exit 1\n\
+         d=\"$HOME/.cache/blender-benchmark-launcher/scenes/abc/classroom\"\n\
+         mkdir -p \"$d\" && touch \"$d/main.blend\"\n",
+    );
+
+    let output = tokio::process::Command::new(runner_dir.join("blender-runner"))
+        .args(["benchmark", "classroom", "--blender-version", "4.2.0"])
+        .args(["--device-type", "CPU", "--threads", "6", "--json"])
+        .current_dir(runner_dir)
+        .env("HOME", runner_dir.join("fake_home"))
+        .env("USER", "benchhub-test-nobody")
+        .env_remove("SNAP_REAL_HOME")
+        .output()
+        .await
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("--threads 6 "), "{stdout}");
+    assert!(stdout.contains("classroom/main.blend"), "{stdout}");
+    assert!(stdout.contains("\"samples_per_minute\": 60.0"), "{stdout}");
+}
+
+#[tokio::test]
+async fn test_blender_runner_fails_when_the_device_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().expect("Failed to create tempdir");
+    let runner_dir = dir.path();
+    // Prevent ensure_blender_runner from symlinking host ~/.cache into tempdir.
+    for sub in ["blender-versions", "benchmark-scripts", "blender-4.2.0"] {
+        std::fs::create_dir_all(runner_dir.join(sub)).unwrap();
+    }
+    std::fs::create_dir_all(runner_dir.join("scenes/abc/monster")).unwrap();
+    ensure_blender_runner(runner_dir).await.unwrap();
+    std::fs::write(runner_dir.join("scenes/abc/monster/main.blend"), "").unwrap();
+    std::fs::write(runner_dir.join("main.py"), "").unwrap();
+    let blender = runner_dir.join("blender-4.2.0/blender");
+    // Blender itself exits with 0 although its Python script raised an error.
+    std::fs::write(
+        &blender,
+        "#!/bin/sh\necho 'ValueError: No matching device of type HIP found. Options are: []'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&blender, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = tokio::process::Command::new(runner_dir.join("blender-runner"))
+        .args(["benchmark", "monster", "--blender-version", "4.2.0"])
+        .args(["--device-type", "HIP", "--json"])
+        .current_dir(runner_dir)
+        .env("HOME", runner_dir.join("fake_home"))
+        .env("USER", "benchhub-test-nobody")
+        .env_remove("SNAP_REAL_HOME")
+        .output()
+        .await
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr.contains("no usable HIP device"), "{stderr}");
+}
+
+#[tokio::test]
 async fn test_blender_runner_matches_hashed_blender_versions_in_runner_dir() {
     let dir = tempdir().expect("Failed to create tempdir");
     let runner_dir = dir.path();

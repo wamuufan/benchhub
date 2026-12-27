@@ -6,9 +6,9 @@
 use crate::state::AppState;
 use crate::theme_detect;
 use benchhub_types::{
-    AppSettings, BenchmarkProfile, DaemonPayload, DaemonRequest, DaemonStateSnapshot, GpuMode,
-    HistorySortOrder, QueueItem, RunBenchmarkParams, RunComparisonDiff, RunOutcome, RunResult,
-    SystemThemeInfo,
+    AppSettings, BenchmarkConfig, BenchmarkProfile, DaemonPayload, DaemonRequest,
+    DaemonStateSnapshot, GpuMode, HistorySortOrder, QueueItem, RunBenchmarkParams,
+    RunComparisonDiff, RunOutcome, RunResult, SystemThemeInfo,
 };
 
 async fn call_unit(state: &tauri::State<'_, AppState>, req: &DaemonRequest) -> Result<(), String> {
@@ -33,7 +33,8 @@ pub fn get_system_locale() -> String {
     theme_detect::detect_system_locale()
 }
 
-#[tauri::command]
+// `async` keeps file access and helper processes off the UI thread; this command is polled.
+#[tauri::command(async)]
 pub fn get_system_theme_info() -> SystemThemeInfo {
     theme_detect::detect_system_theme_info()
 }
@@ -63,6 +64,24 @@ pub async fn save_settings(
     settings: AppSettings,
 ) -> Result<(), String> {
     call_unit(&state, &DaemonRequest::SaveSettings(settings)).await
+}
+
+#[tauri::command]
+pub async fn set_benchmark_config(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    version: String,
+    config: BenchmarkConfig,
+) -> Result<(), String> {
+    call_unit(
+        &state,
+        &DaemonRequest::SetBenchmarkConfig {
+            id,
+            version,
+            config,
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -224,7 +243,6 @@ pub async fn run_benchmark(
     id: String,
     version: String,
     gpu_mode: GpuMode,
-    custom_args: Option<String>,
     duration_secs_override: Option<u64>,
 ) -> Result<RunOutcome, String> {
     daemon_call!(
@@ -233,7 +251,6 @@ pub async fn run_benchmark(
             id,
             version,
             gpu_mode,
-            custom_args,
             duration_secs_override,
         }),
         RunOutcome

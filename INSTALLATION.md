@@ -10,11 +10,20 @@ BenchHub's desktop shell (`benchhub-desktop`) uses Tauri v2 (WebKit2GTK + Ayatan
 
 - `libwebkit2gtk-4_1-0` (Ubuntu/Debian: `libwebkit2gtk-4.1-0`)
 - `libayatana-appindicator3-1`
-- `curl`, `tar`, `xz`, `unzip`
+- `wget`, `tar`, `gzip`, `xz`
+
+Some benchmarks need additional tools; install them only if you use the benchmark:
+
+| Tool | Needed by |
+| --- | --- |
+| `gcc` | C-Ray, STREAM |
+| `gcc`, `make`, zlib headers | FIO (only when no system `fio` is available) |
+| `7zip` (`7zz` or `7z`) | FurMark |
+| `python3` | Blender Benchmark |
 
 **openSUSE Tumbleweed:**
 ```bash
-sudo zypper install -y libwebkit2gtk-4_1-0 libayatana-appindicator3-1 curl tar xz unzip
+sudo zypper install -y libwebkit2gtk-4_1-0 libayatana-appindicator3-1 wget tar gzip xz
 ```
 
 **Ubuntu / Debian:**
@@ -22,10 +31,10 @@ sudo zypper install -y libwebkit2gtk-4_1-0 libayatana-appindicator3-1 curl tar x
 sudo apt update && sudo apt install -y \
     libwebkit2gtk-4.1-0 \
     libayatana-appindicator3-1 \
-    curl \
+    wget \
     tar \
-    xz-utils \
-    unzip
+    gzip \
+    xz-utils
 ```
 
 ---
@@ -58,7 +67,7 @@ cd benchhub-linux-x86_64
 sudo zypper install -y \
     gcc gcc-c++ make pkg-config \
     sqlite3-devel libopenssl-devel \
-    gtk3-devel webkit2gtk3-soup2-devel libayatana-appindicator3-devel librsvg-devel \
+    gtk3-devel 'pkgconfig(webkit2gtk-4.1)' libayatana-appindicator3-devel librsvg-devel \
     fontconfig-devel libxkbcommon-devel libX11-devel \
     curl tar xz unzip
 ```
@@ -126,3 +135,11 @@ BenchHub also provides packaging scripts for Flatpak and Snap:
   ~/.local/bin/Benchhub/uninstall.sh
   ```
   *(User benchmark history and downloaded runners in `~/.local/share/benchhub` are preserved unless removed manually.)*
+
+## Troubleshooting
+
+`benchhubd` prints warnings and errors to the standard error of the desktop app (your terminal, or the user journal when started from the application menu). Set `BENCHHUB_LOG` to `info`, `debug`, or `trace` for more detail:
+
+```bash
+BENCHHUB_LOG=debug benchhub
+```

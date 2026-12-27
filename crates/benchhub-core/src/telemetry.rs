@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 use sysinfo::System;
 use tokio::time::sleep;
 
+/// Readings above this value are treated as sensor glitches. High-end desktop cards can
+/// legitimately draw more than 600 W, so the ceiling stays well above current hardware.
+const MAX_PLAUSIBLE_GPU_POWER_W: f32 = 1500.0;
+
 #[repr(C)]
 struct NvmlUtilization {
     gpu: u32,
@@ -186,8 +190,7 @@ impl NvmlContext {
             if (self.get_power)(self.device, &mut mw) == 0 {
                 // NVML returns milliwatts (mW) -> divide by 1000.0 to get Watts (W)
                 let w = (mw as f32) / 1000.0;
-                // Laptop dGPU is typically 10-175W. Ignore invalid spikes / error codes > 500W
-                if w > 0.0 && w < 500.0 {
+                if w > 0.0 && w < MAX_PLAUSIBLE_GPU_POWER_W {
                     return Some(w);
                 }
             }
@@ -301,6 +304,34 @@ fn read_sysfs_f32(path: &Path) -> Option<f32> {
     fs::read_to_string(path).ok()?.trim().parse::<f32>().ok()
 }
 
+/// Returns the first plausible temperature (°C) among millidegree sysfs sensor files.
+fn read_first_temp_c(paths: &[PathBuf]) -> Option<f32> {
+    paths
+        .iter()
+        .filter_map(|p| read_sysfs_f32(p))
+        .map(|millidegrees| millidegrees / 1000.0)
+        .find(|temp| *temp > 0.0 && *temp < 140.0)
+}
+
+/// Lightweight CPU temperature reader that resolves the real CPU sensors once, so repeated
+/// polling never rescans sysfs or mistakes an SSD / Wi-Fi sensor for the processor.
+pub struct CpuTempProbe {
+    paths: Vec<PathBuf>,
+}
+
+impl CpuTempProbe {
+    pub fn discover() -> Self {
+        Self {
+            paths: SensorCache::new().cpu_temp_paths,
+        }
+    }
+
+    /// Reads the current CPU temperature in °C, or `None` when no CPU sensor is available.
+    pub fn read(&self) -> Option<f32> {
+        read_first_temp_c(&self.paths)
+    }
+}
+
 /// Returns true if a `/sys/class/power_supply/*` entry belongs to a peripheral device
 /// (e.g., mouse/keyboard `hidpp_battery_*`) rather than the laptop's main battery.
 pub fn is_non_system_power_supply(name: &str, scope: Option<&str>) -> bool {
@@ -327,7 +358,6 @@ pub struct SensorCache {
     pub apu_power_paths: Vec<PathBuf>,
     pub battery_power_paths: Vec<PathBuf>,
     pub battery_sensors: Vec<BatterySensor>,
-    pub ac_online_path: Option<PathBuf>,
     pub ac_online_paths: Vec<PathBuf>,
     pub cpu_temp_paths: Vec<PathBuf>,
     pub gpu_temp_paths: Vec<PathBuf>,
@@ -353,7 +383,6 @@ impl SensorCache {
             apu_power_paths: Vec::new(),
             battery_power_paths: Vec::new(),
             battery_sensors: Vec::new(),
-            ac_online_path: None,
             ac_online_paths: Vec::new(),
             cpu_temp_paths: Vec::new(),
             gpu_temp_paths: Vec::new(),
@@ -498,9 +527,6 @@ impl SensorCache {
             } else if is_mains {
                 let online_path = p.join("online");
                 if online_path.exists() {
-                    if self.ac_online_path.is_none() {
-                        self.ac_online_path = Some(online_path.clone());
-                    }
                     self.ac_online_paths.push(online_path);
                 }
             }
@@ -583,12 +609,13 @@ pub fn parse_frequency_sysfs(path: &Path) -> Option<f32> {
         if content.contains('*') {
             for line in content.lines() {
                 if line.contains('*') {
-                    for token in line.split_whitespace() {
+                    // The leading `N:` is the state index, not a frequency.
+                    let clock = line.split_once(':').map_or(line, |(_, rest)| rest);
+                    for token in clock.split_whitespace() {
                         let clean = token
                             .trim_end_matches('*')
                             .trim_end_matches("Mhz")
-                            .trim_end_matches("MHz")
-                            .trim_end_matches(':');
+                            .trim_end_matches("MHz");
                         if let Ok(mhz) = clean.parse::<f32>() {
                             if mhz > 0.0 && mhz < 10000.0 {
                                 return Some(mhz);
@@ -629,6 +656,36 @@ pub struct TelemetryEngine {
     rapl_path: Option<PathBuf>,
     sensor_cache: SensorCache,
     nvml: Option<NvmlContext>,
+    /// Set once NVML initialization was attempted, so missing drivers are not probed repeatedly.
+    nvml_attempted: bool,
+    /// Whether the proprietary NVIDIA kernel driver is loaded.
+    nvidia_driver_loaded: bool,
+}
+
+/// GPU-related part of a telemetry sample.
+struct GpuSample {
+    temp: f32,
+    usage: f32,
+    freq_mhz: f32,
+    vram_freq_mhz: f32,
+    vram_usage_mb: f32,
+    power_w: f32,
+    throttle: String,
+}
+
+impl GpuSample {
+    /// Reading reported for a runtime-suspended dGPU, which is powered down and must stay asleep.
+    fn suspended() -> Self {
+        Self {
+            temp: 0.0,
+            usage: 0.0,
+            freq_mhz: 0.0,
+            vram_freq_mhz: 0.0,
+            vram_usage_mb: 0.0,
+            power_w: 0.0,
+            throttle: "none".to_string(),
+        }
+    }
 }
 
 impl Default for TelemetryEngine {
@@ -639,45 +696,65 @@ impl Default for TelemetryEngine {
 
 impl TelemetryEngine {
     pub fn new() -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_cpu_frequency();
-        sys.refresh_memory();
-        let rapl_path = find_rapl_energy_path();
-        // Prime the initial RAPL baseline so even the very first sample computes valid power.
-        let (last_energy_uj, last_energy_time) = match rapl_path
+        let mut engine = Self {
+            sys: System::new(),
+            last_energy_uj: None,
+            last_energy_time: None,
+            rapl_path: find_rapl_energy_path(),
+            sensor_cache: SensorCache::new(),
+            // NVML is loaded on first use: initializing it wakes a suspended dGPU and maps the
+            // driver library, which is wasted work for iGPU-only sampling.
+            nvml: None,
+            nvml_attempted: false,
+            nvidia_driver_loaded: Path::new("/proc/driver/nvidia/version").exists(),
+        };
+        engine.reset_baseline();
+        engine
+    }
+
+    /// Restarts interval-based measurements (CPU load, RAPL power) from the current instant so the
+    /// next sample does not average over the time spent idle or paused.
+    pub fn reset_baseline(&mut self) {
+        self.sys.refresh_cpu_usage();
+        let energy_uj = self
+            .rapl_path
             .as_ref()
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            Some(uj) => (Some(uj), Some(Instant::now())),
-            None => (None, None),
-        };
-        let nvml = NvmlContext::init();
-        Self {
-            sys,
-            last_energy_uj,
-            last_energy_time,
-            rapl_path,
-            sensor_cache: SensorCache::new(),
-            nvml,
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        self.last_energy_uj = energy_uj;
+        self.last_energy_time = energy_uj.map(|_| Instant::now());
+    }
+
+    fn ensure_nvml(&mut self) {
+        if self.nvml_attempted || self.sensor_cache.is_nvidia_pci_suspended() {
+            return;
         }
+        self.nvml_attempted = true;
+        self.nvml = NvmlContext::init();
+    }
+
+    /// Returns `true` when the dedicated GPU was requested but is runtime-suspended.
+    /// Any NVML query would power it up again just to report that it is idle.
+    fn is_requested_dgpu_suspended(&self, gpu_mode: GpuMode) -> bool {
+        gpu_mode == GpuMode::NvidiaDgpu
+            && (self.nvml.is_some() || self.nvidia_driver_loaded)
+            && self.sensor_cache.is_nvidia_pci_suspended()
     }
 
     /// Creates a `TelemetryEngine` backed by the provided `SensorCache` (primarily for deterministic tests).
     pub fn with_sensor_cache(sensor_cache: SensorCache) -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_cpu_frequency();
-        sys.refresh_memory();
-        Self {
-            sys,
+        let mut engine = Self {
+            sys: System::new(),
             last_energy_uj: None,
             last_energy_time: None,
             rapl_path: None,
             sensor_cache,
             nvml: None,
-        }
+            nvml_attempted: true,
+            nvidia_driver_loaded: false,
+        };
+        engine.reset_baseline();
+        engine
     }
 
     /// Returns mutable access to discovered sysfs sensor paths.
@@ -722,8 +799,17 @@ impl TelemetryEngine {
         0.0
     }
 
-    pub fn sample_gpu_usage(&self) -> f32 {
-        self.sample_gpu_usage_for(self.resolve_use_nvml(GpuMode::Auto))
+    fn sample_gpu(&self, use_nvml: bool) -> GpuSample {
+        let temp = self.sample_gpu_temp_for(use_nvml);
+        GpuSample {
+            temp,
+            usage: self.sample_gpu_usage_for(use_nvml),
+            freq_mhz: self.sample_gpu_freq_mhz_for(use_nvml),
+            vram_freq_mhz: self.sample_vram_freq_mhz_for(use_nvml),
+            vram_usage_mb: self.sample_vram_usage_mb_for(use_nvml),
+            power_w: self.sample_gpu_power_w_for(use_nvml),
+            throttle: self.sample_gpu_throttling_for(temp, use_nvml),
+        }
     }
 
     fn sample_gpu_usage_for(&self, use_nvml: bool) -> f32 {
@@ -740,32 +826,13 @@ impl TelemetryEngine {
         self.sample_sysfs_gpu_usage()
     }
 
-    pub fn sample_gpu_temp(&self) -> f32 {
-        self.sample_gpu_temp_for(self.resolve_use_nvml(GpuMode::Auto))
-    }
-
     fn sample_gpu_temp_for(&self, use_nvml: bool) -> f32 {
         if use_nvml {
             if let Some(nvml) = &self.nvml {
-                if let Some(temp) = nvml.sample_temperature() {
-                    return temp;
-                }
-                return 0.0;
+                return nvml.sample_temperature().unwrap_or(0.0);
             }
         }
-        for p in &self.sensor_cache.gpu_temp_paths {
-            if let Some(val) = read_sysfs_f32(p) {
-                let temp = val / 1000.0;
-                if temp > 0.0 && temp < 140.0 {
-                    return temp;
-                }
-            }
-        }
-        0.0
-    }
-
-    pub fn sample_gpu_freq_mhz(&self) -> f32 {
-        self.sample_gpu_freq_mhz_for(self.resolve_use_nvml(GpuMode::Auto))
+        read_first_temp_c(&self.sensor_cache.gpu_temp_paths).unwrap_or(0.0)
     }
 
     fn sample_gpu_freq_mhz_for(&self, use_nvml: bool) -> f32 {
@@ -785,10 +852,6 @@ impl TelemetryEngine {
         0.0
     }
 
-    pub fn sample_vram_freq_mhz(&self) -> f32 {
-        self.sample_vram_freq_mhz_for(self.resolve_use_nvml(GpuMode::Auto))
-    }
-
     fn sample_vram_freq_mhz_for(&self, use_nvml: bool) -> f32 {
         if use_nvml {
             if let Some(nvml) = &self.nvml {
@@ -804,10 +867,6 @@ impl TelemetryEngine {
             }
         }
         0.0
-    }
-
-    pub fn sample_vram_usage_mb(&self) -> f32 {
-        self.sample_vram_usage_mb_for(self.resolve_use_nvml(GpuMode::Auto))
     }
 
     fn sample_vram_usage_mb_for(&self, use_nvml: bool) -> f32 {
@@ -828,10 +887,6 @@ impl TelemetryEngine {
             }
         }
         0.0
-    }
-
-    pub fn sample_gpu_throttling(&self, gpu_temp: f32) -> String {
-        self.sample_gpu_throttling_for(gpu_temp, self.resolve_use_nvml(GpuMode::Auto))
     }
 
     fn sample_gpu_throttling_for(&self, gpu_temp: f32, use_nvml: bool) -> String {
@@ -888,48 +943,56 @@ impl TelemetryEngine {
             }
         }
 
-        let mut cpu_temp = 0.0;
-        for p in &self.sensor_cache.cpu_temp_paths {
-            if let Some(val) = read_sysfs_f32(p) {
-                let temp = val / 1000.0;
-                if temp > 0.0 && temp < 140.0 {
-                    cpu_temp = temp;
-                    break;
-                }
-            }
-        }
+        let cpu_temp = read_first_temp_c(&self.sensor_cache.cpu_temp_paths).unwrap_or(0.0);
 
-        let use_nvml = self.resolve_use_nvml(gpu_mode);
-        let gpu_temp = self.sample_gpu_temp_for(use_nvml);
+        if gpu_mode != GpuMode::Integrated {
+            self.ensure_nvml();
+        }
+        let mut gpu_shares_cpu_rail = false;
+        let gpu = if self.is_requested_dgpu_suspended(gpu_mode) {
+            GpuSample::suspended()
+        } else {
+            let use_nvml = self.resolve_use_nvml(gpu_mode);
+            gpu_shares_cpu_rail = !use_nvml && self.gpu_shares_cpu_power_sensor();
+            self.sample_gpu(use_nvml)
+        };
+
         let cpu_usage = self.sys.global_cpu_info().cpu_usage();
-        let gpu_usage = self.sample_gpu_usage_for(use_nvml);
-        let gpu_freq_mhz = self.sample_gpu_freq_mhz_for(use_nvml);
-        let vram_freq_mhz = self.sample_vram_freq_mhz_for(use_nvml);
-        let vram_usage_mb = self.sample_vram_usage_mb_for(use_nvml);
         let power_w = self.sample_power_w().unwrap_or(0.0);
-        let gpu_power_w = self.sample_gpu_power_w_for(use_nvml);
-        let ac_power_w = self.sample_ac_power_w(power_w, gpu_power_w);
+        // On APUs both values come from the same package sensor; count it only once.
+        let extra_gpu_power_w = if gpu_shares_cpu_rail {
+            0.0
+        } else {
+            gpu.power_w
+        };
+        let ac_power_w = self.sample_ac_power_w(power_w, extra_gpu_power_w);
         let ram_usage_mb = (self.sys.used_memory() as f32) / 1024.0 / 1024.0;
         let cpu_throttle = self.sample_cpu_throttling(cpu_temp);
-        let gpu_throttle = self.sample_gpu_throttling_for(gpu_temp, use_nvml);
 
         TelemetryData {
             timestamp: Utc::now().timestamp_millis(),
             cpu_temp,
-            gpu_temp,
+            gpu_temp: gpu.temp,
             cpu_usage,
-            gpu_usage,
+            gpu_usage: gpu.usage,
             cpu_freq,
-            gpu_freq_mhz,
-            vram_freq_mhz,
+            gpu_freq_mhz: gpu.freq_mhz,
+            vram_freq_mhz: gpu.vram_freq_mhz,
             power_w,
-            gpu_power_w,
+            gpu_power_w: gpu.power_w,
             ac_power_w,
             ram_usage_mb,
-            vram_usage_mb,
+            vram_usage_mb: gpu.vram_usage_mb,
             cpu_throttle,
-            gpu_throttle,
+            gpu_throttle: gpu.throttle,
         }
+    }
+
+    /// Returns `true` when CPU and GPU power are read from the same APU package sensor.
+    fn gpu_shares_cpu_power_sensor(&self) -> bool {
+        self.rapl_path.is_none()
+            && !self.sensor_cache.cpu_power_paths.is_empty()
+            && self.sensor_cache.cpu_power_paths == self.sensor_cache.gpu_power_paths
     }
 
     pub fn sample_power_w(&mut self) -> Option<f32> {
@@ -1001,19 +1064,10 @@ impl TelemetryEngine {
         None
     }
 
-    pub fn sample_gpu_power_w(&self) -> f32 {
-        self.sample_gpu_power_w_for(self.resolve_use_nvml(GpuMode::Auto))
-    }
-
     fn sample_gpu_power_w_for(&self, use_nvml: bool) -> f32 {
         if use_nvml {
             if let Some(nvml) = &self.nvml {
-                if let Some(w) = nvml.sample_power_w() {
-                    if w > 0.0 && w < 500.0 {
-                        return w;
-                    }
-                }
-                return 0.0;
+                return nvml.sample_power_w().unwrap_or(0.0);
             }
         }
 
@@ -1023,7 +1077,7 @@ impl TelemetryEngine {
             if let Some(uw) = read_sysfs_f32(p) {
                 if uw > 0.0 {
                     let w = uw / 1_000_000.0;
-                    if w < 500.0 {
+                    if w < MAX_PLAUSIBLE_GPU_POWER_W {
                         total_w += w;
                     }
                 }
@@ -1052,20 +1106,13 @@ impl TelemetryEngine {
         }
 
         // 2. If plugged in to AC Mains (or online), estimate total wall/AC draw
-        let is_ac_online = if !self.sensor_cache.ac_online_paths.is_empty() {
-            self.sensor_cache
-                .ac_online_paths
+        // Systems without a mains sensor (desktops) are always on AC.
+        let ac_paths = &self.sensor_cache.ac_online_paths;
+        let is_ac_online = ac_paths.is_empty()
+            || ac_paths
                 .iter()
                 .filter_map(|p| fs::read_to_string(p).ok())
-                .any(|s| s.trim() == "1")
-        } else {
-            self.sensor_cache
-                .ac_online_path
-                .as_ref()
-                .and_then(|p| fs::read_to_string(p).ok())
-                .map(|s| s.trim() == "1")
-                .unwrap_or(true)
-        };
+                .any(|s| s.trim() == "1");
 
         if is_ac_online && (cpu_power > 0.0 || gpu_power > 0.0) {
             // CPU + GPU power + ~12W base system load (display, RAM, motherboard, fans)
@@ -1123,7 +1170,9 @@ pub fn calculate_power_watts(delta_uj: u64, elapsed_seconds: f32) -> f32 {
 }
 
 pub fn get_sensor_diagnosis() -> String {
-    let engine = TelemetryEngine::new();
+    let mut engine = TelemetryEngine::new();
+    engine.ensure_nvml();
+    let dgpu_suspended = engine.is_requested_dgpu_suspended(GpuMode::NvidiaDgpu);
     let mut parts = Vec::new();
     if !engine.sensor_cache.cpu_temp_paths.is_empty() {
         parts.push(format!(
@@ -1133,7 +1182,10 @@ pub fn get_sensor_diagnosis() -> String {
     } else {
         parts.push("No CPU Temp Sensor".to_string());
     }
-    if engine.nvml.is_some() {
+    if dgpu_suspended {
+        // NVML can only be verified by waking the card, so just report its presence.
+        parts.push("NVIDIA dGPU Detected".to_string());
+    } else if engine.nvml.is_some() {
         parts.push("NVIDIA NVML (dGPU) Active".to_string());
     } else if !engine.sensor_cache.gpu_temp_paths.is_empty() {
         parts.push(format!(
@@ -1225,150 +1277,82 @@ pub fn get_system_info_summary() -> String {
     }
 }
 
-pub fn get_detected_gpu_names() -> (Option<String>, Option<String>) {
-    let mut dgpu = None;
-    let mut igpu = None;
+/// Minimum time between two CPU load readings for the kernel counters to yield a usable delta.
+const CPU_USAGE_WARMUP: Duration = Duration::from_millis(200);
 
-    if let Ok(entries) = fs::read_dir("/proc/driver/nvidia/gpus") {
-        for entry in entries.flatten() {
-            let info_path = entry.path().join("information");
-            if let Ok(content) = fs::read_to_string(info_path) {
-                for line in content.lines() {
-                    if line.starts_with("Model:") {
-                        let model = line.trim_start_matches("Model:").trim();
-                        if !model.is_empty() {
-                            dgpu = Some(model.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-            if dgpu.is_some() {
-                break;
-            }
-        }
-    }
+/// How long sensor handles (notably the NVML driver session) are kept after sampling pauses.
+const PAUSED_ENGINE_RELEASE: Duration = Duration::from_secs(30);
 
-    if let Ok(output) = std::process::Command::new("lspci").output() {
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let line_lower = line.to_lowercase();
-            if line_lower.contains("vga compatible controller")
-                || line_lower.contains("3d controller")
-                || line_lower.contains("display controller")
-            {
-                if line.contains("NVIDIA") {
-                    if dgpu.is_none() {
-                        let name = if let Some(start) = line.find('[') {
-                            if let Some(end) = line.find(']') {
-                                &line[start + 1..end]
-                            } else {
-                                line
-                            }
-                        } else {
-                            line
-                        };
-                        dgpu = Some(format!("NVIDIA {}", name.trim()));
-                    }
-                } else if line.contains("AMD") || line.contains("Advanced Micro Devices") {
-                    if igpu.is_none() {
-                        let name = if let Some(start) = line.find('[') {
-                            if let Some(end) = line.find(']') {
-                                &line[start + 1..end]
-                            } else {
-                                line
-                            }
-                        } else {
-                            line
-                        };
-                        let clean = name
-                            .replace("AMD/ATI", "")
-                            .replace("Advanced Micro Devices", "");
-                        igpu = Some(format!("AMD {}", clean.trim()));
-                    }
-                } else if line.contains("Intel") && igpu.is_none() {
-                    let name = if let Some(start) = line.find('[') {
-                        if let Some(end) = line.find(']') {
-                            &line[start + 1..end]
-                        } else {
-                            line
-                        }
-                    } else {
-                        line
-                    };
-                    igpu = Some(format!("Intel {}", name.trim()));
-                }
-            }
-        }
-    }
-
-    (dgpu, igpu)
+/// Takes one standalone sample, waiting just long enough for interval-based metrics to be valid.
+/// Blocks the calling thread; run it on a blocking worker from async code.
+pub fn sample_once(gpu_mode: GpuMode) -> TelemetryData {
+    let mut engine = TelemetryEngine::new();
+    std::thread::sleep(CPU_USAGE_WARMUP);
+    engine.read_current_for_mode(gpu_mode)
 }
 
-pub async fn start_telemetry_loop(
-    tx: tokio::sync::mpsc::Sender<TelemetryData>,
-    interval_rx: tokio::sync::watch::Receiver<u64>,
-) {
-    let (_mode_tx, mode_rx) = tokio::sync::watch::channel(GpuMode::Auto);
-    start_telemetry_loop_with_mode(tx, interval_rx, mode_rx).await;
-}
-
-/// Streams periodic [`TelemetryData`] samples for the active [`GpuMode`],
-/// waking immediately when the interval or selected GPU mode changes.
-/// Continuously samples live hardware telemetry at `interval_rx` milliseconds
-/// for `gpu_mode_rx`, pausing sensor polling whenever the effective interval is `0`.
+/// Continuously samples live hardware telemetry at `interval_rx` milliseconds for the GPU selected
+/// by `gpu_mode_rx`, waking immediately when either value changes.
+///
+/// An interval of `0` pauses sampling entirely. Sensors are opened on first use and released again
+/// after a longer pause, so an idle daemon neither polls hardware nor keeps a dGPU awake.
 pub async fn start_telemetry_loop_with_mode(
     tx: tokio::sync::mpsc::Sender<TelemetryData>,
     mut interval_rx: tokio::sync::watch::Receiver<u64>,
     mut gpu_mode_rx: tokio::sync::watch::Receiver<GpuMode>,
 ) {
-    let mut engine = TelemetryEngine::new();
-    let mut current_interval = *interval_rx.borrow_and_update();
-    let mut current_gpu_mode = *gpu_mode_rx.borrow_and_update();
+    let mut engine: Option<TelemetryEngine> = None;
+    let mut needs_warmup = true;
+
     loop {
-        if interval_rx.has_changed().unwrap_or(false) {
-            current_interval = *interval_rx.borrow_and_update();
-        }
-        if gpu_mode_rx.has_changed().unwrap_or(false) {
-            current_gpu_mode = *gpu_mode_rx.borrow_and_update();
-        }
-        if current_interval == 0 {
+        let interval_ms = *interval_rx.borrow_and_update();
+        let gpu_mode = *gpu_mode_rx.borrow_and_update();
+
+        if interval_ms == 0 {
+            needs_warmup = true;
             tokio::select! {
                 _ = tx.closed() => break,
-                res = interval_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    current_interval = *interval_rx.borrow_and_update();
-                }
-                res = gpu_mode_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    current_gpu_mode = *gpu_mode_rx.borrow_and_update();
-                }
+                res = interval_rx.changed() => if res.is_err() { break },
+                res = gpu_mode_rx.changed() => if res.is_err() { break },
+                _ = sleep(PAUSED_ENGINE_RELEASE), if engine.is_some() => engine = None,
             }
             continue;
         }
-        let data = engine.read_current_for_mode(current_gpu_mode);
+
+        if needs_warmup {
+            match engine.as_mut() {
+                Some(active) => active.reset_baseline(),
+                // Sensor discovery scans sysfs, so keep it off the async workers.
+                None => match tokio::task::spawn_blocking(TelemetryEngine::new).await {
+                    Ok(created) => engine = Some(created),
+                    Err(err) => {
+                        tracing::error!("Failed to initialize telemetry sensors: {}", err);
+                        break;
+                    }
+                },
+            }
+            needs_warmup = false;
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = sleep(CPU_USAGE_WARMUP) => {}
+            }
+            // Settings may have changed while warming up; re-evaluate them before sampling.
+            continue;
+        }
+
+        let Some(active) = engine.as_mut() else {
+            needs_warmup = true;
+            continue;
+        };
+        let data = active.read_current_for_mode(gpu_mode);
         if tx.send(data).await.is_err() {
             break;
         }
-        let dur = Duration::from_millis(current_interval.max(100));
+
         tokio::select! {
-            _ = sleep(dur) => {},
-            res = interval_rx.changed() => {
-                if res.is_err() {
-                    break;
-                }
-                current_interval = *interval_rx.borrow_and_update();
-            }
-            res = gpu_mode_rx.changed() => {
-                if res.is_err() {
-                    break;
-                }
-                current_gpu_mode = *gpu_mode_rx.borrow_and_update();
-            }
+            _ = sleep(Duration::from_millis(interval_ms.max(100))) => {},
+            res = interval_rx.changed() => if res.is_err() { break },
+            res = gpu_mode_rx.changed() => if res.is_err() { break },
         }
     }
 }
@@ -1588,48 +1572,84 @@ pub fn get_power_profile() -> String {
     "Unknown".to_string()
 }
 
-/// Quickly reads the current CPU temperature in degrees Celsius from sysfs without a full system refresh.
-pub fn get_instant_cpu_temp() -> f32 {
-    // 1. Try hwmon paths
-    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(files) = fs::read_dir(&path) {
-                for file in files.flatten() {
-                    let name = file.file_name();
-                    let name_str = name.to_string_lossy();
-                    if name_str.starts_with("temp") && name_str.ends_with("_input") {
-                        if let Ok(content) = fs::read_to_string(file.path()) {
-                            if let Ok(val) = content.trim().parse::<f32>() {
-                                let temp = val / 1000.0;
-                                if temp > 15.0 && temp < 130.0 {
-                                    return temp;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_cache() -> SensorCache {
+        SensorCache {
+            cpu_power_paths: Vec::new(),
+            gpu_power_paths: Vec::new(),
+            apu_power_paths: Vec::new(),
+            battery_power_paths: Vec::new(),
+            battery_sensors: Vec::new(),
+            ac_online_paths: Vec::new(),
+            cpu_temp_paths: Vec::new(),
+            gpu_temp_paths: Vec::new(),
+            gpu_usage_paths: Vec::new(),
+            gpu_freq_paths: Vec::new(),
+            vram_freq_paths: Vec::new(),
+            vram_used_paths: Vec::new(),
+            processor_cooling_cur_states: Vec::new(),
+            nvidia_pci_runtime_status_paths: Vec::new(),
         }
     }
 
-    // 2. Try thermal_zone paths
-    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("thermal_zone") {
-                let temp_path = entry.path().join("temp");
-                if let Ok(content) = fs::read_to_string(&temp_path) {
-                    if let Ok(val) = content.trim().parse::<f32>() {
-                        let temp = val / 1000.0;
-                        if temp > 15.0 && temp < 130.0 {
-                            return temp;
-                        }
-                    }
-                }
-            }
+    #[test]
+    fn suspended_dgpu_reports_idle_values_instead_of_igpu_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("runtime_status");
+        let busy = dir.path().join("gpu_busy_percent");
+        std::fs::write(&status, "suspended\n").unwrap();
+        std::fs::write(&busy, "73\n").unwrap();
+
+        let mut cache = empty_cache();
+        cache.nvidia_pci_runtime_status_paths = vec![status.clone()];
+        cache.gpu_usage_paths = vec![busy];
+        let mut engine = TelemetryEngine::with_sensor_cache(cache);
+        engine.nvidia_driver_loaded = true;
+
+        let asleep = engine.read_current_for_mode(GpuMode::NvidiaDgpu);
+        assert_eq!(asleep.gpu_usage, 0.0);
+        assert_eq!(asleep.gpu_throttle, "none");
+
+        // The integrated GPU must stay observable while the dGPU sleeps.
+        let igpu = engine.read_current_for_mode(GpuMode::Integrated);
+        assert_eq!(igpu.gpu_usage, 73.0);
+    }
+
+    #[test]
+    fn dpm_clock_table_reports_frequency_instead_of_state_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("pp_dpm_mclk");
+        for (content, expected) in [
+            ("0: 1000Mhz *\n1: 2800Mhz \n", 1000.0),
+            ("0: 1000Mhz \n1: 2800Mhz *\n", 2800.0),
+            ("0: 1000MHz \n1: 2400MHz \n2: 2800MHz*\n", 2800.0),
+        ] {
+            std::fs::write(&table, content).unwrap();
+            assert_eq!(parse_frequency_sysfs(&table), Some(expected));
         }
     }
 
-    0.0
+    #[test]
+    fn shared_apu_power_sensor_is_counted_once_in_wall_power() {
+        let dir = tempfile::tempdir().unwrap();
+        let power = dir.path().join("power1_average");
+        let online = dir.path().join("online");
+        std::fs::write(&power, "20000000\n").unwrap();
+        std::fs::write(&online, "1\n").unwrap();
+
+        let mut cache = empty_cache();
+        cache.cpu_power_paths = vec![power.clone()];
+        cache.gpu_power_paths = vec![power];
+        cache.ac_online_paths = vec![online];
+        let mut engine = TelemetryEngine::with_sensor_cache(cache);
+
+        let sample = engine.read_current_for_mode(GpuMode::Integrated);
+        assert!((sample.power_w - 20.0).abs() < 0.01);
+        assert!((sample.gpu_power_w - 20.0).abs() < 0.01);
+        // 20 W package + 12 W base load, not 20 + 20 + 12.
+        assert!((sample.ac_power_w - 32.0).abs() < 0.01);
+    }
 }

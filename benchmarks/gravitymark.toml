@@ -10,6 +10,75 @@ run_cmd = "./gravitymark"
 run_args = ["-temporal", "1", "-close", "1", "-sensors", "1", "-benchmark", "1", "-vk"]
 download_cmd = "wget --progress=bar:force:noscroll -c https://tellusim.com/download/GravityMark_1.89.run -O gravitymark.run && chmod +x gravitymark.run && export TAR_OPTIONS='--no-same-owner --no-same-permissions' && ./gravitymark.run --tar -xf && rm -f gravitymark.run && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR/bin\" || exit 1\\nexport LD_LIBRARY_PATH=\"$DIR/bin:$LD_LIBRARY_PATH\"\\necho \"\" | ./GravityMark.x64 \"$@\"\\n' > gravitymark && chmod +x gravitymark"
 
+args_template = [
+    "{temporal}", "-close", "1", "{sensors}", "-benchmark", "1",
+    "{resolution}", "{asteroids}", "{raytracing}", "{show_fps}", "{show_info}", "{extra}", "-{api}",
+]
+
+[[options]]
+id = "api"
+label = "Graphics API"
+kind = "hidden"
+default = "vk"
+
+[[options]]
+id = "resolution"
+label = "Resolution"
+kind = "resolution"
+choices = [{ value = "", label = "Automatic" }, { value = "1280x720" }, { value = "1920x1080" }, { value = "2560x1440" }, { value = "3840x2160" }]
+args = ["-width", "{resolution:w}", "-height", "{resolution:h}"]
+
+[[options]]
+id = "asteroids"
+label = "Number of asteroids"
+help = "Scores are only comparable between runs with the same count."
+kind = "number"
+min = 1000
+max = 1000000
+args = ["-a", "{value}"]
+
+[[options]]
+id = "raytracing"
+label = "Ray tracing"
+help = "Requires a GPU with hardware ray tracing."
+kind = "toggle"
+default = "false"
+when = { api = ["vk"] }
+args = ["-raytracing", "1"]
+
+[[options]]
+id = "temporal"
+label = "Temporal anti-aliasing"
+kind = "toggle"
+default = "true"
+args = ["-temporal", "1"]
+args_off = ["-temporal", "0"]
+
+[[options]]
+id = "sensors"
+label = "Show GPU sensors"
+kind = "toggle"
+default = "true"
+advanced = true
+args = ["-sensors", "1"]
+args_off = ["-sensors", "0"]
+
+[[options]]
+id = "show_fps"
+label = "Show frame rate"
+kind = "toggle"
+default = "false"
+advanced = true
+args = ["-fps", "1"]
+
+[[options]]
+id = "show_info"
+label = "Show system information"
+kind = "toggle"
+default = "false"
+advanced = true
+args = ["-info", "1"]
+
 [[versions]]
 version = "vulkan"
 download_size = "~190 MB"
@@ -21,6 +90,7 @@ score_unit = "Points"
 
 [[versions]]
 version = "opengl"
+option_defaults = { api = "gl" }
 download_size = "~190 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://tellusim.com/download/GravityMark_1.89.run -O gravitymark.run && chmod +x gravitymark.run && export TAR_OPTIONS='--no-same-owner --no-same-permissions' && ./gravitymark.run --tar -xf && rm -f gravitymark.run && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR/bin\" || exit 1\\nexport LD_LIBRARY_PATH=\"$DIR/bin:$LD_LIBRARY_PATH\"\\necho \"\" | ./GravityMark.x64 \"$@\"\\n' > gravitymark && chmod +x gravitymark"
 run_cmd = "./gravitymark"

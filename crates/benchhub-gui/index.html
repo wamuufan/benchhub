@@ -49,6 +49,7 @@
         width: 100vw;
         overflow: hidden;
         font-family: var(--font-family);
+        background: var(--window-bg);
         user-select: none;
       }
 
@@ -155,13 +156,14 @@
 
       .status-dot.running {
         background: var(--color-warning);
-        animation: pulse 1.5s infinite;
+        /* Discrete steps: a smooth animation would repaint at full frame rate for the whole
+           benchmark and distort the very results being measured. */
+        animation: pulse 1.6s steps(1) infinite;
       }
 
       @keyframes pulse {
-        0% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.4; transform: scale(1.2); }
-        100% { opacity: 1; transform: scale(1); }
+        0% { opacity: 1; }
+        50% { opacity: 0.4; }
       }
 
       /* Content Area */
@@ -662,6 +664,11 @@
         gap: 0.5rem;
       }
 
+      .catalog-version-row select {
+        /* Let long version names shrink instead of overflowing the card. */
+        min-width: 0;
+      }
+
       .empty-grid-state {
         grid-column: 1 / -1;
         padding: 3rem;
@@ -792,7 +799,6 @@
         position: fixed;
         inset: 0;
         background: rgba(0, 0, 0, 0.65);
-        backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -820,6 +826,122 @@
 
       .modal-panel.modal-panel-details {
         max-width: 920px;
+      }
+
+      .modal-panel.modal-panel-config {
+        /* Keep the buttons visible while a long form scrolls. */
+        overflow: hidden;
+      }
+
+      .modal-panel-config .modal-body {
+        overflow-y: auto;
+        min-height: 0;
+        padding-right: 0.5rem;
+      }
+
+      .config-intro {
+        margin: 0 0 1rem 0;
+        font-size: 0.85rem;
+        color: var(--text-secondary);
+      }
+
+      .config-section {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+
+      .config-row {
+        flex-wrap: nowrap;
+      }
+
+      .config-row .settings-info {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .config-row .inline-control {
+        flex-shrink: 0;
+        justify-content: flex-end;
+        max-width: 55%;
+      }
+
+      .settings-info p.config-default-hint {
+        color: var(--accent-color);
+      }
+
+      .settings-info p.config-error,
+      .config-block p.config-error {
+        color: var(--color-error);
+        font-weight: 600;
+      }
+
+      input[type="text"].invalid {
+        border-color: var(--color-error) !important;
+      }
+
+      .config-input-number,
+      .config-input-resolution {
+        width: 7.5rem;
+      }
+
+      .config-input-path {
+        width: 17rem;
+        max-width: 100%;
+      }
+
+      .config-input-args {
+        width: 100%;
+        box-sizing: border-box;
+        font-family: monospace;
+      }
+
+      .config-advanced {
+        margin-top: 1rem;
+      }
+
+      .config-advanced summary {
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--accent-color);
+        margin-bottom: 0.75rem;
+      }
+
+      .config-block {
+        margin-top: 1.1rem;
+      }
+
+      .config-block h4 {
+        margin: 0 0 0.25rem 0;
+        font-size: 0.95rem;
+        color: var(--text-primary);
+      }
+
+      .config-block p {
+        margin: 0 0 0.5rem 0;
+        font-size: 0.8rem;
+        color: var(--text-secondary);
+      }
+
+      .config-preview {
+        display: block;
+        padding: 0.65rem 0.85rem;
+        background: var(--view-bg);
+        border: 1px solid var(--card-border);
+        border-radius: var(--radius-widget);
+        font-size: 0.8rem;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        word-break: break-word;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .history-version {
+        max-width: 15rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
       .details-summary-strip {

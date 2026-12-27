@@ -125,6 +125,7 @@ fn test_app_settings_serialization() {
         custom_runners_dir: String::new(),
         theme: Default::default(),
         disable_telemetry_during_runs: true,
+        benchmark_configs: Default::default(),
     };
 
     let serialized = serde_json::to_string(&custom).expect("Failed to serialize AppSettings");

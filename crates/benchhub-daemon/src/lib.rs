@@ -7,27 +7,30 @@ use anyhow::{Context, Result};
 use benchhub_core::{
     config,
     db::Db,
-    engine::BenchmarkEngine,
+    engine::{BenchmarkEngine, RunOverrides},
     eula, export,
     logging::{clean_terminal_chunk, TerminalRingBuffer},
     service::BenchHubService,
     telemetry, thermal, utils,
 };
 use benchhub_types::{
-    normalize_run_status, validate_custom_arg, ActiveTaskInfo, AppSettings, BenchmarkProfile,
+    normalize_run_status, ActiveTaskInfo, AppSettings, BenchmarkConfig, BenchmarkProfile,
     DaemonEvent, DaemonInfo, DaemonNotification, DaemonPayload, DaemonRequest, DaemonResponse,
-    DaemonStateSnapshot, GpuMode, QueueItem, RunBenchmarkParams, RunComparisonDiff, RunOutcome,
-    RunResult, TelemetryData, MAX_IPC_FRAME_BYTES,
+    DaemonStateSnapshot, GpuMode, OptionKind, QueueItem, RunBenchmarkParams, RunComparisonDiff,
+    RunOutcome, RunResult, TelemetryData, MAX_IPC_FRAME_BYTES,
 };
 use chrono::Utc;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, OnceCell, RwLock};
+
+/// Time beyond a configured run time for setup, file creation and reporting.
+const RUN_TIME_GRACE_SECS: u64 = 60;
 
 const EMBEDDED_PROFILES: &[(&str, &str)] = &[
     ("7zip.toml", include_str!("../../../benchmarks/7zip.toml")),
@@ -76,19 +79,36 @@ pub fn default_socket_path() -> PathBuf {
     benchhub_types::resolve_daemon_socket_path(unsafe { libc::geteuid() })
 }
 
-/// Ensures parent directory of the IPC socket exists with owner-only `0o700` permissions.
+/// Ensures the parent directory of the IPC socket exists.
+///
+/// Missing directories are created with owner-only `0o700` permissions. The permissions of an
+/// existing directory are left alone, since it may be shared (e.g. `$HOME` or `/tmp`), but a
+/// directory owned by another unprivileged user is rejected because that user could replace the
+/// socket. The socket itself is always restricted to its owner.
 pub fn ensure_socket_parent_secure(socket_path: &Path) -> Result<()> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create socket parent dir {:?}", parent))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o700);
-                let _ = std::fs::set_permissions(parent, perms);
-            }
-        }
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let Some(parent) = socket_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .with_context(|| format!("Failed to create socket parent dir {:?}", parent))?;
+
+    let owner = std::fs::metadata(parent)
+        .with_context(|| format!("Failed to inspect socket parent dir {:?}", parent))?
+        .uid();
+    if owner != 0 && owner != unsafe { libc::geteuid() } {
+        anyhow::bail!(
+            "Refusing to place the IPC socket in {:?}: it is owned by another user (UID {})",
+            parent,
+            owner
+        );
     }
     Ok(())
 }
@@ -160,18 +180,92 @@ struct ActiveTaskRecord {
     cancel_tx: Option<watch::Sender<bool>>,
 }
 
+/// Minimum spacing between terminal log events. Chatty benchmarks print thousands of lines per
+/// second, and every event costs a JSON round trip plus a terminal repaint in the GUI.
+const LOG_EVENT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Pending log text above this size is sent without waiting for [`LOG_EVENT_INTERVAL`].
+const MAX_PENDING_LOG_BYTES: usize = 64 * 1024;
+
+/// Stores terminal output in `buffer` and broadcasts it as [`DaemonEvent::TerminalLog`].
+///
+/// The first chunk after a quiet period is sent immediately; bursts are merged into one event per
+/// [`LOG_EVENT_INTERVAL`]. Order relative to `Clear` commands is preserved.
+async fn run_log_worker(
+    mut log_rx: mpsc::UnboundedReceiver<LogCommand>,
+    buffer: Arc<Mutex<TerminalRingBuffer>>,
+    event_tx: broadcast::Sender<DaemonEvent>,
+) {
+    let mut pending = String::new();
+    let mut next_flush = tokio::time::Instant::now();
+    let flush = |pending: &mut String| {
+        if !pending.is_empty() {
+            let _ = event_tx.send(DaemonEvent::TerminalLog(std::mem::take(pending)));
+        }
+    };
+
+    loop {
+        let command = tokio::select! {
+            command = log_rx.recv() => command,
+            _ = tokio::time::sleep_until(next_flush), if !pending.is_empty() => {
+                flush(&mut pending);
+                next_flush = tokio::time::Instant::now() + LOG_EVENT_INTERVAL;
+                continue;
+            }
+        };
+        match command {
+            None => {
+                flush(&mut pending);
+                return;
+            }
+            Some(LogCommand::Clear(ack_tx)) => {
+                flush(&mut pending);
+                buffer.lock().await.clear();
+                let _ = event_tx.send(DaemonEvent::ClearTerminal);
+                next_flush = tokio::time::Instant::now();
+                if let Some(tx) = ack_tx {
+                    let _ = tx.send(());
+                }
+            }
+            Some(LogCommand::Chunk(raw_chunk)) => {
+                let cleaned = clean_terminal_chunk(&raw_chunk);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                buffer.lock().await.push_cleaned(&cleaned);
+                if event_tx.receiver_count() == 0 {
+                    pending.clear();
+                    continue;
+                }
+                pending.push_str(&cleaned);
+                let now = tokio::time::Instant::now();
+                if now >= next_flush || pending.len() >= MAX_PENDING_LOG_BYTES {
+                    flush(&mut pending);
+                    next_flush = now + LOG_EVENT_INTERVAL;
+                }
+            }
+        }
+    }
+}
+
 /// Shared daemon state holding execution engine, telemetry stream, SQLite database, and task queue.
 pub struct DaemonRuntime {
     data_dir: PathBuf,
     settings_path: PathBuf,
     service: RwLock<Arc<BenchHubService>>,
     settings: RwLock<AppSettings>,
+    /// Serializes changes to `settings` together with writing them to disk.
+    settings_write_lock: Mutex<()>,
     profiles: Arc<Vec<BenchmarkProfile>>,
     terminal_buffer: Arc<Mutex<TerminalRingBuffer>>,
     log_tx: mpsc::UnboundedSender<LogCommand>,
     queue: Mutex<Vec<QueueItem>>,
     is_queue_running: AtomicBool,
     active_task: Mutex<Option<ActiveTaskRecord>>,
+    /// Set while runner files are being removed. Only changed while holding `active_task`, so no
+    /// run or install can start on a half-deleted runner.
+    is_uninstalling: AtomicBool,
+    hardware_capabilities: OnceCell<String>,
     installed_cache: RwLock<(HashMap<String, bool>, HashMap<String, bool>)>,
     telemetry_interval_tx: watch::Sender<u64>,
     telemetry_gpu_mode_tx: watch::Sender<GpuMode>,
@@ -187,10 +281,12 @@ pub struct DaemonRuntime {
     shutdown_tx: watch::Sender<bool>,
 }
 
-/// Reduced background telemetry cadence (ms) when idle and not viewing the Monitor tab.
-pub const IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS: u64 = 5_000;
+/// Oldest cached telemetry sample that may stand in for a run too short to be sampled itself.
+const MAX_FALLBACK_SAMPLE_AGE_MS: i64 = 5_000;
 
 /// Computes the effective daemon telemetry polling interval in milliseconds (`0` pauses polling).
+///
+/// Sensors are only polled while someone uses the data: during a run or on the Monitor tab.
 pub fn effective_telemetry_interval_ms(
     base_interval_ms: u64,
     disable_during_runs: bool,
@@ -202,7 +298,7 @@ pub fn effective_telemetry_interval_ms(
     } else if run_active || monitor_active {
         base_interval_ms
     } else {
-        base_interval_ms.max(IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS)
+        0
     }
 }
 
@@ -248,36 +344,12 @@ impl DaemonRuntime {
             settings.terminal_buffer_lines,
         )));
 
-        let (log_tx, mut log_rx) = mpsc::unbounded_channel::<LogCommand>();
-        let terminal_buf_clone = terminal_buffer.clone();
-        let event_tx_logs = event_tx.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = log_rx.recv().await {
-                match cmd {
-                    LogCommand::Clear(ack_tx) => {
-                        {
-                            let mut buf = terminal_buf_clone.lock().await;
-                            buf.clear();
-                        }
-                        let _ = event_tx_logs.send(DaemonEvent::ClearTerminal);
-                        if let Some(tx) = ack_tx {
-                            let _ = tx.send(());
-                        }
-                    }
-                    LogCommand::Chunk(raw_chunk) => {
-                        let cleaned = clean_terminal_chunk(&raw_chunk);
-                        if cleaned.is_empty() {
-                            continue;
-                        }
-                        {
-                            let mut buf = terminal_buf_clone.lock().await;
-                            buf.push_str(&cleaned);
-                        }
-                        let _ = event_tx_logs.send(DaemonEvent::TerminalLog(cleaned));
-                    }
-                }
-            }
-        });
+        let (log_tx, log_rx) = mpsc::unbounded_channel::<LogCommand>();
+        tokio::spawn(run_log_worker(
+            log_rx,
+            terminal_buffer.clone(),
+            event_tx.clone(),
+        ));
 
         let (tele_tx, mut tele_rx) = mpsc::channel::<TelemetryData>(128);
         let configured_interval_ms = settings.telemetry_interval_ms;
@@ -324,12 +396,15 @@ impl DaemonRuntime {
             settings_path,
             service: RwLock::new(service),
             settings: RwLock::new(settings),
+            settings_write_lock: Mutex::new(()),
             profiles: profiles_arc,
             terminal_buffer,
             log_tx,
             queue: Mutex::new(Vec::new()),
             is_queue_running: AtomicBool::new(false),
             active_task: Mutex::new(None),
+            is_uninstalling: AtomicBool::new(false),
+            hardware_capabilities: OnceCell::new(),
             installed_cache: RwLock::new((HashMap::new(), HashMap::new())),
             telemetry_interval_tx: interval_tx,
             telemetry_gpu_mode_tx: gpu_mode_tx,
@@ -428,8 +503,12 @@ impl DaemonRuntime {
         let _ = self.event_tx.send(DaemonEvent::Notification(notification));
     }
 
+    /// Broadcasts the current state without the terminal history, which subscribers already have.
     async fn emit_state_changed(&self) {
-        let snap = self.build_snapshot().await;
+        if self.event_tx.receiver_count() == 0 {
+            return;
+        }
+        let snap = self.build_state(Vec::new()).await;
         let _ = self
             .event_tx
             .send(DaemonEvent::StateChanged(Box::new(snap)));
@@ -500,6 +579,11 @@ impl DaemonRuntime {
 
     /// Builds a consistent snapshot of daemon state for newly connected or synchronized clients.
     pub async fn build_snapshot(&self) -> DaemonStateSnapshot {
+        let recent_terminal_logs = self.terminal_buffer.lock().await.lines_vec();
+        self.build_state(recent_terminal_logs).await
+    }
+
+    async fn build_state(&self, recent_terminal_logs: Vec<String>) -> DaemonStateSnapshot {
         let (installed_map, installed_versions_map) = {
             let cache = self.installed_cache.read().await;
             (cache.0.clone(), cache.1.clone())
@@ -510,10 +594,6 @@ impl DaemonRuntime {
         };
         let queue = self.queue.lock().await.clone();
         let is_queue_running = self.is_queue_running.load(Ordering::SeqCst);
-        let recent_terminal_logs = {
-            let buf = self.terminal_buffer.lock().await;
-            buf.lines_vec()
-        };
         let settings = self.settings.read().await.clone();
 
         DaemonStateSnapshot {
@@ -542,8 +622,7 @@ impl DaemonRuntime {
         match req {
             DaemonRequest::Ping => Ok(DaemonPayload::Pong),
             DaemonRequest::GetDaemonInfo => {
-                let has_active_task = self.active_task.lock().await.is_some()
-                    || self.is_queue_running.load(Ordering::SeqCst);
+                let has_active_task = self.is_busy(&*self.active_task.lock().await);
                 Ok(DaemonPayload::DaemonInfo(DaemonInfo {
                     pid: std::process::id(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -554,9 +633,7 @@ impl DaemonRuntime {
                 }))
             }
             DaemonRequest::Shutdown => {
-                let has_active_task = self.active_task.lock().await.is_some()
-                    || self.is_queue_running.load(Ordering::SeqCst);
-                if has_active_task {
+                if self.is_busy(&*self.active_task.lock().await) {
                     return Err(
                         "Cannot shut down daemon while a benchmark or install task is active"
                             .to_string(),
@@ -604,26 +681,30 @@ impl DaemonRuntime {
             DaemonRequest::UninstallBenchmark { id, version } => {
                 {
                     let active = self.active_task.lock().await;
-                    if active.is_some() || self.is_queue_running.load(Ordering::SeqCst) {
+                    if self.is_busy(&active) {
                         return Err(
                             "Cannot uninstall while a benchmark or queue is running".to_string()
                         );
                     }
+                    self.is_uninstalling.store(true, Ordering::SeqCst);
                     let mut q = self.queue.lock().await;
                     q.retain(|item| {
                         !(item.id == id && (version.is_empty() || item.version == version))
                     });
                 }
                 let service = self.current_service().await;
-                if let Err(err) = service.uninstall(&id, &version).await {
-                    let msg = err.to_string();
+                let result = service.uninstall(&id, &version).await;
+                self.is_uninstalling.store(false, Ordering::SeqCst);
+                self.refresh_installed_cache().await;
+                if let Err(err) = result {
+                    let msg = format!("{:#}", err);
                     self.emit_notification(DaemonNotification::TaskFailed {
                         benchmark_id: id,
                         reason: msg.clone(),
                     });
+                    self.emit_state_changed().await;
                     return Err(msg);
                 }
-                self.refresh_installed_cache().await;
                 self.emit_notification(DaemonNotification::UninstallCompleted {
                     benchmark_id: id,
                     version,
@@ -716,6 +797,14 @@ impl DaemonRuntime {
             ))),
             DaemonRequest::SaveSettings(new_settings) => {
                 self.apply_and_save_settings(new_settings).await?;
+                Ok(DaemonPayload::Unit)
+            }
+            DaemonRequest::SetBenchmarkConfig {
+                id,
+                version,
+                config,
+            } => {
+                self.set_benchmark_config(&id, &version, config).await?;
                 Ok(DaemonPayload::Unit)
             }
             DaemonRequest::GetFilteredHistory {
@@ -867,7 +956,7 @@ impl DaemonRuntime {
                     .db
                     .get_runs_by_ids(&run_ids)
                     .map_err(|e| e.to_string())?;
-                let path = export::export_comparison_png(&runs).map_err(|e| e.to_string())?;
+                let path = run_blocking(move || export::export_comparison_png(&runs)).await??;
                 let path_str = path.to_string_lossy().to_string();
                 self.emit_notification(DaemonNotification::ExportCompleted {
                     path: path_str.clone(),
@@ -875,14 +964,19 @@ impl DaemonRuntime {
                 Ok(DaemonPayload::Text(path_str))
             }
             DaemonRequest::GetHardwareCapabilities => {
-                Ok(DaemonPayload::Text(telemetry::get_sensor_diagnosis()))
+                // Sensor discovery is costly and its result does not change at runtime.
+                let summary = self
+                    .hardware_capabilities
+                    .get_or_try_init(|| run_blocking(telemetry::get_sensor_diagnosis))
+                    .await?;
+                Ok(DaemonPayload::Text(summary.clone()))
             }
-            DaemonRequest::GetPowerProfile => {
-                Ok(DaemonPayload::Text(telemetry::get_power_profile()))
-            }
-            DaemonRequest::GetSystemInfoSummary => {
-                Ok(DaemonPayload::Text(telemetry::get_system_info_summary()))
-            }
+            DaemonRequest::GetPowerProfile => Ok(DaemonPayload::Text(
+                run_blocking(telemetry::get_power_profile).await?,
+            )),
+            DaemonRequest::GetSystemInfoSummary => Ok(DaemonPayload::Text(
+                run_blocking(telemetry::get_system_info_summary).await?,
+            )),
             DaemonRequest::SetMonitorActive(active) => {
                 self.set_monitor_active(active);
                 Ok(DaemonPayload::Unit)
@@ -890,13 +984,54 @@ impl DaemonRuntime {
         }
     }
 
+    /// Whether a run, install, queue, or uninstall currently owns the runners. Callers pass the
+    /// locked `active_task` slot so the answer stays valid until they release the lock.
+    fn is_busy(&self, active: &Option<ActiveTaskRecord>) -> bool {
+        active.is_some()
+            || self.is_queue_running.load(Ordering::SeqCst)
+            || self.is_uninstalling.load(Ordering::SeqCst)
+    }
+
     fn validate_queue_item(&self, item: &QueueItem) -> std::result::Result<(), String> {
         if !self.profiles.iter().any(|p| p.id == item.id) {
             return Err(format!("Unknown benchmark profile '{}'", item.id));
         }
-        if let Some(ref raw_args) = item.custom_args {
-            parse_and_validate_custom_args(raw_args)?;
+        Ok(())
+    }
+
+    /// Validates and stores the settings of one benchmark version. They apply to every later run,
+    /// including items that are already queued.
+    async fn set_benchmark_config(
+        &self,
+        id: &str,
+        version: &str,
+        config: BenchmarkConfig,
+    ) -> std::result::Result<(), String> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("Profile not found: {}", id))?;
+        let config = profile.normalize_config(version, &config)?;
+        for option in &profile.options {
+            if option.kind == OptionKind::Directory {
+                if let Some(dir) = config.options.get(&option.id).filter(|dir| !dir.is_empty()) {
+                    ensure_writable_dir(dir)?;
+                }
+            }
         }
+
+        let _write_guard = self.settings_write_lock.lock().await;
+        let mut settings = self.settings.read().await.clone();
+        let key = profile.config_key(version);
+        if config.is_empty() {
+            settings.benchmark_configs.remove(&key);
+        } else {
+            settings.benchmark_configs.insert(key, config);
+        }
+        config::save_settings(&self.settings_path, &settings).map_err(|e| e.to_string())?;
+        *self.settings.write().await = settings;
+        self.emit_state_changed().await;
         Ok(())
     }
 
@@ -904,7 +1039,10 @@ impl DaemonRuntime {
         &self,
         mut new_settings: AppSettings,
     ) -> std::result::Result<(), String> {
+        let _write_guard = self.settings_write_lock.lock().await;
         new_settings.sanitize();
+        // Clients may hold an older copy; benchmark settings only change via `SetBenchmarkConfig`.
+        new_settings.benchmark_configs = self.settings.read().await.benchmark_configs.clone();
         config::save_settings(&self.settings_path, &new_settings).map_err(|e| e.to_string())?;
 
         let prev_runners_dir = {
@@ -980,7 +1118,7 @@ impl DaemonRuntime {
 
         {
             let mut active = self.active_task.lock().await;
-            if active.is_some() || self.is_queue_running.load(Ordering::SeqCst) {
+            if self.is_busy(&active) {
                 self.emit_notification(DaemonNotification::AlreadyRunning);
                 return Err("Another task is already running".to_string());
             }
@@ -989,10 +1127,7 @@ impl DaemonRuntime {
                     benchmark_id: id.clone(),
                     version: version.clone(),
                     is_install: true,
-                    is_stress: profile
-                        .test_type
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case("stress")),
+                    is_stress: profile.is_stress_test(),
                     started_at_epoch_ms: Utc::now().timestamp_millis(),
                 },
                 cancel_tx: Some(cancel_tx),
@@ -1076,15 +1211,11 @@ impl DaemonRuntime {
         };
         {
             let active = self.active_task.lock().await;
-            if active.is_some()
-                || self
-                    .is_queue_running
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-            {
+            if self.is_busy(&active) {
                 self.emit_notification(DaemonNotification::AlreadyRunning);
                 return Err("A task or queue is already running".to_string());
             }
+            self.is_queue_running.store(true, Ordering::SeqCst);
         }
 
         self.clear_terminal_logs_sync().await;
@@ -1160,27 +1291,26 @@ impl DaemonRuntime {
             .ok_or_else(|| format!("Profile not found: {}", params.id))?;
 
         let settings = self.settings.read().await.clone();
-        let is_stress = profile
-            .test_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("stress"));
+        let is_stress = profile.is_stress_test();
 
-        let parsed_custom_args = if let Some(ref raw) = params.custom_args {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(parse_and_validate_custom_args(trimmed)?)
-            }
-        } else {
-            None
-        };
+        let config = settings
+            .benchmark_configs
+            .get(&profile.config_key(&params.version))
+            .cloned()
+            .unwrap_or_default();
+        let configured_run = profile.resolve_run(&params.version, &config);
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
         {
             let mut active = self.active_task.lock().await;
-            if active.is_some() || (!from_queue && self.is_queue_running.load(Ordering::SeqCst)) {
+            // Queue items run while the queue itself is marked as running.
+            let blocked = if from_queue {
+                active.is_some()
+            } else {
+                self.is_busy(&active)
+            };
+            if blocked {
                 self.emit_notification(DaemonNotification::AlreadyRunning);
                 return Err("Another benchmark or install task is already running".to_string());
             }
@@ -1202,16 +1332,34 @@ impl DaemonRuntime {
             "=== [BenchHub] Starting: {} ({}) ===\n",
             profile.name, params.version
         ));
+        if !configured_run.summary.is_empty() {
+            self.push_log_chunk(format!(
+                "[BenchHub] Custom settings: {}\n",
+                configured_run.summary
+            ));
+        }
         self.emit_state_changed().await;
 
-        let effective_args = build_effective_args(
+        let mut args = configured_run.args;
+        benchhub_core::engine::apply_duration_override(
             &profile,
             &params.version,
-            parsed_custom_args.as_deref(),
+            &mut args,
             params.duration_secs_override,
         );
         let timeout_secs =
-            resolve_timeout_secs(is_stress, &settings, params.duration_secs_override);
+            resolve_timeout_secs(is_stress, &settings, params.duration_secs_override).map(
+                |limit| match configured_run.run_time_secs {
+                    // A run time chosen by the user must not be cut off by the general limit.
+                    Some(secs) => limit.max(secs.saturating_add(RUN_TIME_GRACE_SECS)),
+                    None => limit,
+                },
+            );
+        let overrides = RunOverrides {
+            args: Some(args),
+            env: configured_run.env,
+            timeout_secs,
+        };
 
         // Optional pre-run thermal conditioning
         let log_tx_therm = self.log_tx.clone();
@@ -1223,7 +1371,8 @@ impl DaemonRuntime {
                 let _ = log_tx_therm.send(LogCommand::Chunk(msg));
             },
             move |status| {
-                let _ = log_tx_status.send(LogCommand::Chunk(format!("[BenchHub] {}\n", status)));
+                // `\r` updates the countdown in place instead of filling the console with it.
+                let _ = log_tx_status.send(LogCommand::Chunk(format!("[BenchHub] {}\r", status)));
             },
         )
         .await;
@@ -1275,23 +1424,24 @@ impl DaemonRuntime {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect::<String>();
-        let logs_dir = self.data_dir.join("logs");
-        let _ = std::fs::create_dir_all(&logs_dir);
-        let run_timestamp = Utc::now().timestamp();
-        let log_file_path = logs_dir.join(format!(
+        let run_started = Utc::now();
+        let run_timestamp = run_started.timestamp();
+        // Millisecond precision keeps quick consecutive runs from sharing one log file.
+        let log_file_path = self.data_dir.join("logs").join(format!(
             "{}_{}_{}.log",
-            safe_id_for_log, safe_ver_for_log, run_timestamp
+            safe_id_for_log,
+            safe_ver_for_log,
+            run_started.timestamp_millis()
         ));
 
         let started_at = Instant::now();
         let service = self.current_service().await;
         let log_tx_run = self.log_tx.clone();
         let run_res = service
-            .run_benchmark_custom(
+            .run_benchmark(
                 &params.id,
                 &params.version,
-                effective_args.as_deref(),
-                timeout_secs,
+                overrides,
                 params.gpu_mode,
                 cancel_rx,
                 Some(log_file_path.clone()),
@@ -1300,6 +1450,7 @@ impl DaemonRuntime {
                 },
             )
             .await;
+        let elapsed_secs = started_at.elapsed().as_secs_f32().max(0.1);
 
         let mut samples = if record_telemetry {
             let mut rec = self.telemetry_samples_recorder.lock().await;
@@ -1322,25 +1473,24 @@ impl DaemonRuntime {
             && !self.disable_telemetry_during_runs.load(Ordering::Acquire)
             && samples.is_empty()
         {
-            let fallback_sample = if let Some(cached) = self.latest_telemetry.read().await.clone() {
-                cached
-            } else {
-                let mode = params.gpu_mode;
-                tokio::task::spawn_blocking(move || {
-                    telemetry::TelemetryEngine::new().read_current_for_mode(mode)
-                })
+            let oldest_allowed_ms = Utc::now().timestamp_millis() - MAX_FALLBACK_SAMPLE_AGE_MS;
+            let recent = self
+                .latest_telemetry
+                .read()
                 .await
-                .unwrap_or_else(|_| telemetry::TelemetryEngine::new().read_current())
-            };
-            samples.push(fallback_sample);
+                .clone()
+                .filter(|sample| sample.timestamp >= oldest_allowed_ms);
+            let mode = params.gpu_mode;
+            match recent {
+                Some(sample) => samples.push(sample),
+                None => samples.extend(run_blocking(move || telemetry::sample_once(mode)).await),
+            }
         }
 
         {
             let mut active = self.active_task.lock().await;
             *active = None;
         }
-
-        let elapsed_secs = started_at.elapsed().as_secs_f32().max(0.1);
 
         match run_res {
             Ok(output) => {
@@ -1351,18 +1501,27 @@ impl DaemonRuntime {
 
                 if should_save {
                     let summary = telemetry::calculate_telemetry_summary(&samples);
+                    let (system_info_summary, power_profile) = run_blocking(|| {
+                        (
+                            telemetry::get_system_info_summary(),
+                            telemetry::get_power_profile(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let version_label = match profile.effective_version(&params.version) {
+                        "" => "default",
+                        version => version,
+                    };
                     let run_record = RunResult {
                         id: 0,
                         benchmark_id: params.id.clone(),
                         category: profile.category.clone(),
-                        preset_or_version: if params.version.is_empty() {
-                            profile
-                                .default_version
-                                .clone()
-                                .or_else(|| profile.version.clone())
-                                .unwrap_or_else(|| "default".to_string())
+                        // Scores of differently configured runs are not comparable, so say so.
+                        preset_or_version: if configured_run.summary.is_empty() {
+                            version_label.to_string()
                         } else {
-                            params.version.clone()
+                            format!("{} · {}", version_label, configured_run.summary)
                         },
                         gpu_mode: params.gpu_mode.as_str().to_string(),
                         score: output.score,
@@ -1395,9 +1554,9 @@ impl DaemonRuntime {
                         peak_power_w: summary.peak_power_w,
                         avg_ac_power_w: summary.avg_ac_power_w,
                         peak_ac_power_w: summary.peak_ac_power_w,
-                        system_info_summary: telemetry::get_system_info_summary(),
+                        system_info_summary,
                         log_path: log_file_path.to_string_lossy().to_string(),
-                        power_profile: telemetry::get_power_profile(),
+                        power_profile,
                         is_methodology: false,
                         methodology_parent_id: None,
                         group_name: None,
@@ -1462,12 +1621,22 @@ impl DaemonRuntime {
     }
 }
 
+/// Runs blocking work (sysfs scans, helper processes, rendering) off the async workers.
+async fn run_blocking<T, F>(work: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("Background task failed: {}", e))
+}
+
 fn queue_item_to_params(item: QueueItem) -> RunBenchmarkParams {
     RunBenchmarkParams {
         id: item.id,
         version: item.version,
         gpu_mode: item.gpu_mode,
-        custom_args: item.custom_args,
         duration_secs_override: item.duration_secs_override,
     }
 }
@@ -1479,6 +1648,20 @@ fn non_empty_path(raw: &str) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(trimmed))
     }
+}
+
+/// Reads at most the last `max_bytes` of a file and reports whether earlier content was skipped.
+fn read_file_tail(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > max_bytes;
+    if truncated {
+        file.seek(SeekFrom::Start(len - max_bytes))?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    Ok((bytes, truncated))
 }
 
 /// Safely reads a run's saved log file strictly within `<data_dir>/logs`,
@@ -1518,48 +1701,27 @@ fn read_safe_run_log(data_dir: &Path, raw_log_path: &str) -> std::result::Result
         return Ok(String::new());
     };
 
-    let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read log file: {}", e))?;
-    if bytes.is_empty() {
-        return Ok(String::new());
-    }
-
-    const MAX_LOG_BYTES: usize = 65_536;
-    let slice = if bytes.len() > MAX_LOG_BYTES {
-        &bytes[bytes.len() - MAX_LOG_BYTES..]
-    } else {
-        &bytes[..]
-    };
-    let clean = utils::strip_ansi_codes(&String::from_utf8_lossy(slice));
-    if bytes.len() > MAX_LOG_BYTES {
+    const MAX_LOG_BYTES: u64 = 65_536;
+    let (bytes, truncated) = read_file_tail(&path, MAX_LOG_BYTES)
+        .map_err(|e| format!("Failed to read log file: {}", e))?;
+    let clean = utils::strip_ansi_codes(&String::from_utf8_lossy(&bytes));
+    if truncated {
         Ok(format!("[... earlier log lines truncated ...]\n{}", clean))
     } else {
         Ok(clean)
     }
 }
 
-fn parse_and_validate_custom_args(input: &str) -> std::result::Result<Vec<String>, String> {
-    let mut parsed = Vec::new();
-    for token in input.split_whitespace() {
-        if let Err(reason) = validate_custom_arg(token) {
-            return Err(format!("Unsafe custom argument '{}': {}", token, reason));
-        }
-        parsed.push(token.to_string());
+fn ensure_writable_dir(dir: &str) -> std::result::Result<(), String> {
+    if !Path::new(dir).is_dir() {
+        return Err(format!("Directory does not exist: {}", dir));
     }
-    Ok(parsed)
-}
-
-fn build_effective_args(
-    profile: &BenchmarkProfile,
-    version: &str,
-    custom_args: Option<&[String]>,
-    duration_secs_override: Option<u64>,
-) -> Option<Vec<String>> {
-    benchhub_core::engine::apply_duration_override(
-        profile,
-        version,
-        custom_args,
-        duration_secs_override,
-    )
+    let c_path = std::ffi::CString::new(dir).map_err(|e| e.to_string())?;
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+        return Err(format!("Directory is not writable: {}", dir));
+    }
+    Ok(())
 }
 
 fn resolve_timeout_secs(
@@ -1655,6 +1817,8 @@ pub async fn serve_unix_socket(
                         }
                         Err(err) => {
                             tracing::warn!("Unix socket accept error: {}", err);
+                            // Errors such as EMFILE persist; do not spin until they clear up.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -1740,6 +1904,30 @@ pub fn is_process_alive(pid: i32) -> bool {
     {
         let _ = pid;
         true
+    }
+}
+
+/// Resolves once the process with `pid` has terminated.
+///
+/// Uses a pidfd so the daemon sleeps until the kernel reports the exit; falls back to a slow poll
+/// where pidfds are unavailable (old kernels or restrictive sandboxes).
+pub async fn wait_for_process_exit(pid: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw_fd >= 0 {
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
+            let interest = tokio::io::Interest::READABLE;
+            if let Ok(async_fd) = tokio::io::unix::AsyncFd::with_interest(fd, interest) {
+                if async_fd.readable().await.is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+    while is_process_alive(pid) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -1959,6 +2147,132 @@ mod tests {
         assert!(saw_fresh);
     }
 
+    #[tokio::test]
+    async fn test_log_bursts_are_merged_without_losing_text() {
+        let (event_tx, mut rx) = broadcast::channel(4096);
+        let (log_tx, log_rx) = mpsc::unbounded_channel();
+        let buffer = Arc::new(Mutex::new(TerminalRingBuffer::new(1000)));
+        let worker = tokio::spawn(run_log_worker(log_rx, buffer.clone(), event_tx));
+
+        let expected: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        for line in expected.split_inclusive('\n') {
+            log_tx.send(LogCommand::Chunk(line.to_string())).unwrap();
+        }
+        drop(log_tx);
+        worker.await.unwrap();
+
+        let mut events = 0;
+        let mut received = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let DaemonEvent::TerminalLog(text) = event {
+                events += 1;
+                received.push_str(&text);
+            }
+        }
+        assert_eq!(received, expected);
+        assert_eq!(buffer.lock().await.to_string(), expected);
+        assert!(events < 100, "500 lines were sent as {events} events");
+    }
+
+    #[tokio::test]
+    async fn test_state_broadcasts_omit_terminal_history() {
+        let temp = TempDir::new().unwrap();
+        let runtime = DaemonRuntime::new_with_config(temp.path().join("data"), vec![])
+            .await
+            .unwrap();
+        runtime.push_log_chunk("some output\n".to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut rx = runtime.subscribe_events();
+
+        runtime.emit_state_changed().await;
+        let Ok(DaemonEvent::StateChanged(snapshot)) = rx.recv().await else {
+            panic!("Expected StateChanged event");
+        };
+        assert!(snapshot.recent_terminal_logs.is_empty());
+        assert_eq!(
+            runtime.build_snapshot().await.recent_terminal_logs,
+            vec!["some output\n".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_runs_and_installs_are_rejected_while_uninstalling() {
+        let temp = TempDir::new().unwrap();
+        let profile = BenchmarkProfile {
+            id: "dummy".to_string(),
+            name: "Dummy".to_string(),
+            ..Default::default()
+        };
+        let runtime = DaemonRuntime::new_with_config(temp.path().join("data"), vec![profile])
+            .await
+            .unwrap();
+        runtime.is_uninstalling.store(true, Ordering::SeqCst);
+
+        let run = DaemonRequest::RunBenchmark(RunBenchmarkParams {
+            id: "dummy".to_string(),
+            version: "1.0".to_string(),
+            gpu_mode: GpuMode::Auto,
+            duration_secs_override: None,
+        });
+        assert!(!runtime.handle_request(run).await.ok);
+        let install = DaemonRequest::InstallBenchmark {
+            id: "dummy".to_string(),
+            version: "1.0".to_string(),
+            eula_accepted: true,
+        };
+        assert!(!runtime.handle_request(install).await.ok);
+        assert!(!runtime.handle_request(DaemonRequest::Shutdown).await.ok);
+    }
+
+    #[test]
+    fn test_socket_parent_permissions_only_apply_to_created_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let temp = TempDir::new().unwrap();
+        let shared = temp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_socket_parent_secure(&shared.join("benchhubd.sock")).unwrap();
+        assert_eq!(mode(&shared), 0o755);
+
+        let private = shared.join("private");
+        ensure_socket_parent_secure(&private.join("benchhubd.sock")).unwrap();
+        assert_eq!(mode(&private), 0o700);
+    }
+
+    #[test]
+    fn test_run_log_reader_returns_only_the_tail_of_large_files() {
+        let temp = TempDir::new().unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let log = logs.join("big.log");
+        let mut content = "x".repeat(100_000);
+        content.push_str("\nlast line\n");
+        std::fs::write(&log, &content).unwrap();
+
+        let text = read_safe_run_log(temp.path(), &log.to_string_lossy()).unwrap();
+        assert!(text.starts_with("[... earlier log lines truncated ...]\n"));
+        assert!(text.ends_with("\nlast line\n"));
+        assert!(text.len() < 66_000);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_process_exit_returns_when_process_ends() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("0.2")
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_process_exit(child.id() as i32),
+        )
+        .await
+        .expect("Exit must be noticed even before the parent reaps the process");
+        child.wait().unwrap();
+    }
+
     #[test]
     fn test_parse_parent_pid_filters_invalid_and_self_pids() {
         assert_eq!(parse_parent_pid(None), None);
@@ -1993,7 +2307,6 @@ mod tests {
                 id: "7zip".to_string(),
                 version: "24.08".to_string(),
                 gpu_mode: benchhub_types::GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             });
         }
@@ -2040,10 +2353,7 @@ mod tests {
 
     #[test]
     fn test_effective_telemetry_interval_rules() {
-        assert_eq!(
-            effective_telemetry_interval_ms(500, false, false, false),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        assert_eq!(effective_telemetry_interval_ms(500, false, false, false), 0);
         assert_eq!(
             effective_telemetry_interval_ms(500, false, true, false),
             500
@@ -2052,17 +2362,10 @@ mod tests {
             effective_telemetry_interval_ms(500, false, false, true),
             500
         );
-        assert_eq!(
-            effective_telemetry_interval_ms(250, true, false, false),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        assert_eq!(effective_telemetry_interval_ms(250, true, false, false), 0);
         assert_eq!(effective_telemetry_interval_ms(250, true, true, false), 250);
         assert_eq!(effective_telemetry_interval_ms(250, true, false, true), 0);
         assert_eq!(effective_telemetry_interval_ms(250, true, true, true), 0);
-        assert_eq!(
-            effective_telemetry_interval_ms(10_000, false, false, false),
-            10_000
-        );
     }
 
     #[test]
@@ -2076,20 +2379,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_daemon_telemetry_throttles_off_monitor_and_honors_run_override() {
+    async fn test_daemon_telemetry_pauses_off_monitor_and_honors_run_override() {
         let temp = TempDir::new().unwrap();
         let runtime = DaemonRuntime::new_with_config(temp.path().join("data"), vec![])
             .await
             .unwrap();
 
-        assert_eq!(
-            runtime.current_effective_telemetry_interval_ms(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
-        assert_eq!(
-            *runtime.telemetry_interval_tx.borrow(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        assert_eq!(runtime.current_effective_telemetry_interval_ms(), 0);
 
         runtime
             .dispatch_request(DaemonRequest::SetMonitorActive(true))
@@ -2101,10 +2397,7 @@ mod tests {
             .dispatch_request(DaemonRequest::SetMonitorActive(false))
             .await
             .unwrap();
-        assert_eq!(
-            *runtime.telemetry_interval_tx.borrow(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        assert_eq!(*runtime.telemetry_interval_tx.borrow(), 0);
 
         let mut updated = runtime.settings.read().await.clone();
         updated.telemetry_interval_ms = 250;
@@ -2113,11 +2406,8 @@ mod tests {
             .apply_and_save_settings(updated.clone())
             .await
             .unwrap();
-        // Still off Monitor tab and idle -> stays throttled.
-        assert_eq!(
-            *runtime.telemetry_interval_tx.borrow(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        // Still off Monitor tab and idle -> stays paused.
+        assert_eq!(*runtime.telemetry_interval_tx.borrow(), 0);
 
         // Simulated active run while disable_telemetry_during_runs = true pauses even on Monitor.
         runtime
@@ -2141,10 +2431,103 @@ mod tests {
 
         runtime.run_telemetry_active.store(false, Ordering::Release);
         runtime.sync_telemetry_interval(false);
-        assert_eq!(
-            *runtime.telemetry_interval_tx.borrow(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
+        assert_eq!(*runtime.telemetry_interval_tx.borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_saved_benchmark_settings_reach_the_process_and_the_history() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().join("data");
+        let runner_dir = data_dir.join("runners/configurable/1.0");
+        std::fs::create_dir_all(&runner_dir).unwrap();
+        std::fs::write(
+            runner_dir.join("run.sh"),
+            "#!/bin/sh\necho \"ARGS: $* SCORE: $DEMO_SCORE\"\n",
+        )
+        .unwrap();
+        let profile: BenchmarkProfile = serde_json::from_value(serde_json::json!({
+            "id": "configurable",
+            "name": "Configurable",
+            "category": "CPU",
+            "run_cmd": "./run.sh",
+            "run_args": ["-t", "1"],
+            "score_regex": r"ARGS: -t 4 -q SCORE:\s*([0-9.]+)",
+            "default_version": "1.0",
+            "args_template": ["-t", "{threads}", "{extra}"],
+            "options": [
+                {"id": "threads", "label": "Threads", "kind": "number", "default": "1", "min": 1},
+                {"id": "score", "label": "Score", "kind": "number", "env": {"DEMO_SCORE": "{value}"}},
+                {"id": "dir", "label": "Directory", "kind": "directory"},
+            ],
+        }))
+        .unwrap();
+        let runtime = DaemonRuntime::new_with_config(data_dir.clone(), vec![profile.clone()])
+            .await
+            .unwrap();
+        let set_config = |options: &[(&str, &str)], extra: &str| {
+            let request = DaemonRequest::SetBenchmarkConfig {
+                id: "configurable".into(),
+                version: String::new(),
+                config: BenchmarkConfig {
+                    options: options
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    extra_args: extra.into(),
+                },
+            };
+            let runtime = Arc::clone(&runtime);
+            async move { runtime.handle_request(request).await }
+        };
+
+        for (options, extra) in [
+            (vec![("threads", "0")], ""),
+            (vec![("unknown", "1")], ""),
+            (vec![("dir", "/nonexistent-benchhub-dir")], ""),
+            (vec![], "-y ; rm -rf /"),
+        ] {
+            assert!(!set_config(&options, extra).await.ok, "{options:?} {extra}");
+        }
+        assert!(
+            set_config(&[("threads", "4"), ("score", "77")], "-q")
+                .await
+                .ok
         );
+
+        // Saving general settings from a stale client must not discard benchmark settings.
+        runtime
+            .apply_and_save_settings(AppSettings::default())
+            .await
+            .unwrap();
+
+        let outcome = runtime
+            .execute_single_benchmark(
+                RunBenchmarkParams {
+                    id: "configurable".into(),
+                    version: "1.0".into(),
+                    gpu_mode: GpuMode::Auto,
+                    duration_secs_override: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.score, Some(77.0));
+        let service = runtime.current_service().await;
+        let run = service
+            .get_run_by_id(outcome.run_id.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.preset_or_version, "1.0 · threads=4, score=77, -q");
+
+        // The settings survive a restart, and an empty config restores the defaults.
+        let restarted = DaemonRuntime::new_with_config(data_dir, vec![profile])
+            .await
+            .unwrap();
+        let configs = restarted.settings.read().await.benchmark_configs.clone();
+        assert_eq!(configs["configurable::1.0"].options["threads"], "4");
+        assert!(set_config(&[("threads", "1")], " ").await.ok);
+        assert!(runtime.settings.read().await.benchmark_configs.is_empty());
     }
 
     #[tokio::test]
@@ -2188,18 +2571,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Off-Monitor idle starts throttled, yet benchmark execution still captures full telemetry.
-        assert_eq!(
-            *runtime.telemetry_interval_tx.borrow(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        // Off-Monitor idle starts paused, yet benchmark execution still captures full telemetry.
+        assert_eq!(*runtime.telemetry_interval_tx.borrow(), 0);
         let outcome1 = runtime
             .execute_single_benchmark(
                 RunBenchmarkParams {
                     id: "dummy_bench".to_string(),
                     version: "1.0".to_string(),
                     gpu_mode: GpuMode::Auto,
-                    custom_args: None,
                     duration_secs_override: None,
                 },
                 false,
@@ -2215,10 +2594,7 @@ mod tests {
             !points1.is_empty(),
             "Off-Monitor run must still record telemetry points at configured cadence"
         );
-        assert_eq!(
-            *runtime.telemetry_interval_tx.borrow(),
-            IDLE_BACKGROUND_TELEMETRY_INTERVAL_MS
-        );
+        assert_eq!(*runtime.telemetry_interval_tx.borrow(), 0);
 
         // With disable_telemetry_during_runs = true, even active Monitor view records zero samples.
         settings.disable_telemetry_during_runs = true;
@@ -2235,7 +2611,6 @@ mod tests {
                     id: "dummy_bench".to_string(),
                     version: "1.0".to_string(),
                     gpu_mode: GpuMode::Auto,
-                    custom_args: None,
                     duration_secs_override: None,
                 },
                 false,

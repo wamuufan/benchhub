@@ -4,19 +4,177 @@ category = "AI"
 download_size = "~55 MB"
 description = "LLM inference throughput benchmark based on llama.cpp measuring tokens per second on CPU and GPU."
 default_version = "Standard (stories15M)"
-score_regex = "\\|\\s*tg\\d*\\s*\\|\\s*([\\d\\.]+)\\s*±"
+score_regex = "\\|\\s*tg\\d*(?:\\s*@\\s*d\\d+)?\\s*\\|\\s*([\\d\\.]+)\\s*±"
 score_unit = "token/s"
 run_cmd = "./run-llama-bench"
 run_args = ["-m", "stories15M.gguf", "-p", "512", "-n", "128", "-r", "3", "-o", "md"]
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/ggml-org/llama.cpp/releases/download/b10729/llama-b10729-bin-ubuntu-x64.tar.gz -O llama.tar.gz && tar --no-same-owner --no-same-permissions -xzf llama.tar.gz --strip-components=1 && rm -f llama.tar.gz && wget --progress=bar:force:noscroll -c https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M.gguf -O stories15M.gguf && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR\"\\nexport LD_LIBRARY_PATH=\"$DIR:$LD_LIBRARY_PATH\"\\nexec \"$DIR/llama-bench\" \"$@\"\\n' > run-llama-bench && chmod +x llama-bench run-llama-bench"
 
+args_template = [
+    "-m", "{model}", "-p", "{prompt_tokens}", "-n", "{generated_tokens}", "-r", "{repetitions}",
+    "{threads}", "{depth}", "{batch}", "{micro_batch}", "{flash_attention}", "{cache_type_k}", "{cache_type_v}",
+    "{load_mode}", "{numa}", "{poll}", "{delay}", "{no_warmup}", "{extra}", "-o", "md",
+]
+
+[[options]]
+id = "model"
+label = "Model file"
+kind = "hidden"
+default = "stories15M.gguf"
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "Empty uses the number of physical cores."
+kind = "number"
+min = 1
+max = 1024
+args = ["-t", "{value}"]
+
+[[options]]
+id = "prompt_tokens"
+label = "Prompt tokens"
+kind = "number"
+default = "512"
+min = 1
+max = 131072
+
+[[options]]
+id = "generated_tokens"
+label = "Generated tokens"
+help = "The score is the generation speed."
+kind = "number"
+default = "128"
+min = 1
+max = 131072
+
+[[options]]
+id = "repetitions"
+label = "Repetitions"
+kind = "number"
+default = "3"
+min = 1
+max = 1000
+
+[[options]]
+id = "depth"
+label = "Context already filled"
+help = "Tokens placed in the context before measuring; longer contexts are slower."
+kind = "number"
+min = 1
+max = 131072
+args = ["-d", "{value}"]
+
+[[options]]
+id = "batch"
+label = "Batch size"
+kind = "number"
+min = 1
+max = 65536
+advanced = true
+args = ["-b", "{value}"]
+
+[[options]]
+id = "micro_batch"
+label = "Physical batch size"
+kind = "number"
+min = 1
+max = 65536
+advanced = true
+args = ["-ub", "{value}"]
+
+[[options]]
+id = "flash_attention"
+label = "Flash attention"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "on", label = "On" },
+    { value = "off", label = "Off" },
+]
+args = ["-fa", "{value}"]
+
+[[options]]
+id = "cache_type_k"
+label = "KV cache type (keys)"
+advanced = true
+choices = [
+    { value = "", label = "f16 (default)" },
+    { value = "bf16" },
+]
+args = ["-ctk", "{value}"]
+
+[[options]]
+id = "cache_type_v"
+label = "KV cache type (values)"
+advanced = true
+choices = [
+    { value = "", label = "f16 (default)" },
+    { value = "bf16" },
+]
+args = ["-ctv", "{value}"]
+
+[[options]]
+id = "load_mode"
+label = "Model loading"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "none", label = "Read into RAM" },
+    { value = "mmap", label = "Memory-mapped" },
+    { value = "mlock", label = "Locked in RAM" },
+    { value = "dio", label = "Direct I/O" },
+]
+args = ["-lm", "{value}"]
+
+[[options]]
+id = "numa"
+label = "NUMA mode"
+advanced = true
+choices = [
+    { value = "", label = "Off" },
+    { value = "distribute", label = "Distribute across nodes" },
+    { value = "isolate", label = "Stay on one node" },
+    { value = "numactl", label = "Follow numactl" },
+]
+args = ["--numa", "{value}"]
+
+[[options]]
+id = "poll"
+label = "Thread polling level"
+help = "0 lets idle threads sleep, 100 keeps them spinning."
+kind = "number"
+min = 0
+max = 100
+advanced = true
+args = ["--poll", "{value}"]
+
+[[options]]
+id = "delay"
+label = "Pause between tests"
+kind = "number"
+unit = "s"
+min = 1
+max = 600
+advanced = true
+args = ["--delay", "{value}"]
+
+[[options]]
+id = "no_warmup"
+label = "Skip the warm-up run"
+kind = "toggle"
+default = "false"
+advanced = true
+args = ["--no-warmup"]
+
 [[versions]]
 version = "Fast (stories260K)"
+option_defaults = { model = "stories260K.gguf", repetitions = "5" }
 download_size = "~40 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/ggml-org/llama.cpp/releases/download/b10729/llama-b10729-bin-ubuntu-x64.tar.gz -O llama.tar.gz && tar --no-same-owner --no-same-permissions -xzf llama.tar.gz --strip-components=1 && rm -f llama.tar.gz && wget --progress=bar:force:noscroll -c https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf -O stories260K.gguf && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR\"\\nexport LD_LIBRARY_PATH=\"$DIR:$LD_LIBRARY_PATH\"\\nexec \"$DIR/llama-bench\" \"$@\"\\n' > run-llama-bench && chmod +x llama-bench run-llama-bench"
 run_cmd = "./run-llama-bench"
 run_args = ["-m", "stories260K.gguf", "-p", "512", "-n", "128", "-r", "5", "-o", "md"]
-score_regex = "\\|\\s*tg\\d*\\s*\\|\\s*([\\d\\.]+)\\s*±"
+score_regex = "\\|\\s*tg\\d*(?:\\s*@\\s*d\\d+)?\\s*\\|\\s*([\\d\\.]+)\\s*±"
 score_unit = "token/s"
 
 [[versions]]
@@ -25,5 +183,5 @@ download_size = "~55 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/ggml-org/llama.cpp/releases/download/b10729/llama-b10729-bin-ubuntu-x64.tar.gz -O llama.tar.gz && tar --no-same-owner --no-same-permissions -xzf llama.tar.gz --strip-components=1 && rm -f llama.tar.gz && wget --progress=bar:force:noscroll -c https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M.gguf -O stories15M.gguf && printf '#!/bin/sh\\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\\ncd \"$DIR\"\\nexport LD_LIBRARY_PATH=\"$DIR:$LD_LIBRARY_PATH\"\\nexec \"$DIR/llama-bench\" \"$@\"\\n' > run-llama-bench && chmod +x llama-bench run-llama-bench"
 run_cmd = "./run-llama-bench"
 run_args = ["-m", "stories15M.gguf", "-p", "512", "-n", "128", "-r", "3", "-o", "md"]
-score_regex = "\\|\\s*tg\\d*\\s*\\|\\s*([\\d\\.]+)\\s*±"
+score_regex = "\\|\\s*tg\\d*(?:\\s*@\\s*d\\d+)?\\s*\\|\\s*([\\d\\.]+)\\s*±"
 score_unit = "token/s"

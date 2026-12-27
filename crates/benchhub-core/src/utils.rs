@@ -1,13 +1,10 @@
 use anyhow::{bail, Context, Result};
-use regex::Regex;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 
 /// Strips ANSI escape sequences (e.g. colors, formatting) from a line of text.
+/// Shares one implementation with the terminal buffer so logs and scores are cleaned identically.
 pub fn strip_ansi_codes(input: &str) -> String {
-    static ANSI_REGEX: OnceLock<Regex> = OnceLock::new();
-    let re = ANSI_REGEX.get_or_init(|| Regex::new(r"\x1B\[[0-9;]*[mK]").unwrap());
-    re.replace_all(input, "").to_string()
+    benchhub_types::strip_ansi_sequences(input)
 }
 
 /// Sanitizes a string intended to be an identifier (such as a benchmark ID, version, or category).
@@ -56,41 +53,6 @@ pub fn sanitize_identifier(input: &str) -> Result<String> {
     }
 
     Ok(input.to_string())
-}
-
-/// Sanitizes a filename (e.g. for log files, export CSV/PNG files).
-/// Rejects path traversal sequences (`..`), path separators (`/`, `\`), null bytes, and control characters.
-pub fn sanitize_filename(input: &str) -> Result<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        bail!("Filename cannot be empty");
-    }
-
-    if input.contains('\0') {
-        bail!("Filename contains forbidden null byte");
-    }
-
-    if input.contains('/') || input.contains('\\') {
-        bail!(
-            "Filename contains forbidden path separators ('/' or '\\'): {}",
-            input
-        );
-    }
-
-    if input == "." || input == ".." || input.contains("..") {
-        bail!(
-            "Filename contains forbidden path traversal sequence: {}",
-            input
-        );
-    }
-
-    for c in input.chars() {
-        if c.is_control() {
-            bail!("Filename contains forbidden control character: {:?}", c);
-        }
-    }
-
-    Ok(input.trim().to_string())
 }
 
 /// Normalizes a path by removing redundant `.` and resolving `..` components logically
@@ -176,11 +138,6 @@ pub fn ensure_path_within(base_dir: &Path, target: &Path) -> Result<PathBuf> {
     Ok(target_resolved)
 }
 
-/// Helper returning bool whether `target` is safely within `base_dir`.
-pub fn is_safe_path(base_dir: &Path, target: &Path) -> bool {
-    ensure_path_within(base_dir, target).is_ok()
-}
-
 /// Attempts to detect a shared data directory across containerized/package formats (Flatpak, Snap)
 /// so that benchmark runners and data are shared with the host system (~/.local/share/benchhub).
 pub fn resolve_shared_data_dir() -> Option<PathBuf> {
@@ -240,23 +197,6 @@ pub fn get_data_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Asynchronously ensures that the BenchHub application data directory exists and returns it.
-pub async fn ensure_data_dir() -> Result<PathBuf> {
-    if let Some(shared) = resolve_shared_data_dir() {
-        if tokio::fs::create_dir_all(&shared).await.is_ok() {
-            return Ok(shared);
-        }
-    }
-
-    let base = dirs::data_dir()
-        .ok_or_else(|| anyhow::anyhow!("Failed to determine user data directory"))?;
-    let path = base.join("benchhub");
-    tokio::fs::create_dir_all(&path)
-        .await
-        .with_context(|| format!("Failed to create data directory: {:?}", path))?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,20 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_filename_valid_and_invalid() {
-        assert_eq!(
-            sanitize_filename("benchhub_history.csv").unwrap(),
-            "benchhub_history.csv"
-        );
-        assert_eq!(sanitize_filename("run_123.log").unwrap(), "run_123.log");
-
-        assert!(sanitize_filename("../log.txt").is_err());
-        assert!(sanitize_filename("/etc/passwd").is_err());
-        assert!(sanitize_filename("log\0.txt").is_err());
-        assert!(sanitize_filename("").is_err());
-    }
-
-    #[test]
     fn test_strip_ansi_codes() {
         let colored = "\x1B[31mRed Text\x1B[0m \x1B[1mBold\x1B[m";
         assert_eq!(strip_ansi_codes(colored), "Red Text Bold");
@@ -352,15 +278,10 @@ mod tests {
         assert!(ensure_path_within(base, target_same).is_err());
     }
 
-    #[tokio::test]
-    async fn test_get_data_dir_cross_platform() {
+    #[test]
+    fn test_get_data_dir_cross_platform() {
         let dir = get_data_dir().expect("get_data_dir should succeed on standard environments");
         assert!(dir.ends_with("benchhub"));
         assert!(dir.exists());
-
-        let async_dir = ensure_data_dir()
-            .await
-            .expect("ensure_data_dir should succeed");
-        assert_eq!(dir, async_dir);
     }
 }

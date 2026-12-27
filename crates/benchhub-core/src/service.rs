@@ -1,5 +1,5 @@
 use crate::db::Db;
-use crate::engine::BenchmarkEngine;
+use crate::engine::{BenchmarkEngine, RunOverrides};
 use crate::models::{BenchmarkProfile, GpuMode, HistorySortOrder, RunResult};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,16 +25,6 @@ impl BenchHubService {
             profiles,
             data_dir,
         }
-    }
-
-    #[tracing::instrument(skip_all)]
-    pub async fn install<F>(&self, bench_id: &str, version: &str, on_log: F) -> anyhow::Result<()>
-    where
-        F: FnMut(String) + Send + 'static,
-    {
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        self.install_cancellable(bench_id, version, rx, on_log)
-            .await
     }
 
     #[tracing::instrument(skip_all)]
@@ -67,15 +57,6 @@ impl BenchHubService {
         self.db.clear_history()
     }
 
-    pub async fn clean_all_runners(&self) -> anyhow::Result<()> {
-        let runners_dir = self.engine.get_runners_dir();
-        if runners_dir.exists() {
-            tokio::fs::remove_dir_all(&runners_dir).await?;
-            tokio::fs::create_dir_all(&runners_dir).await?;
-        }
-        Ok(())
-    }
-
     pub fn get_history(
         &self,
         search: &str,
@@ -92,40 +73,13 @@ impl BenchHubService {
         self.db.delete_run(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip_all)]
     pub async fn run_benchmark<F>(
         &self,
         bench_id: &str,
         version: &str,
-        current_gpu_mode: GpuMode,
-        cancel_rx: Receiver<bool>,
-        log_file_path: Option<PathBuf>,
-        on_log: F,
-    ) -> anyhow::Result<crate::engine::BenchmarkRunOutput>
-    where
-        F: FnMut(String) + Send + 'static,
-    {
-        self.run_benchmark_custom(
-            bench_id,
-            version,
-            None,
-            None,
-            current_gpu_mode,
-            cancel_rx,
-            log_file_path,
-            on_log,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip_all)]
-    pub async fn run_benchmark_custom<F>(
-        &self,
-        bench_id: &str,
-        version: &str,
-        custom_args: Option<&[String]>,
-        timeout_secs: Option<u64>,
+        overrides: RunOverrides,
         current_gpu_mode: GpuMode,
         cancel_rx: Receiver<bool>,
         log_file_path: Option<PathBuf>,
@@ -143,15 +97,13 @@ impl BenchHubService {
             .run_version_custom(
                 profile,
                 version,
-                custom_args,
-                timeout_secs,
+                overrides,
                 cancel_rx,
                 log_file_path,
                 current_gpu_mode,
                 on_log,
             )
             .await
-            .map_err(|e| anyhow::anyhow!(e))
     }
 
     pub fn insert_run(&self, run: &RunResult) -> anyhow::Result<i64> {

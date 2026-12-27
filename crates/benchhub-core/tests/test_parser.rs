@@ -210,7 +210,7 @@ async fn test_unigine_execution_isolation_and_cwd() {
         binary_relative_path: Some("extracted/Superposition".to_string()),
         score_unit: Some("Points".to_string()),
         approx_size_mb: Some(1450),
-        test_type: None,
+        ..Default::default()
     };
 
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -383,8 +383,10 @@ async fn test_engine_timeout_stopping() {
         .run_version_custom(
             &profile,
             "",
-            None,
-            Some(1),
+            benchhub_core::engine::RunOverrides {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
             cancel_rx,
             None,
             GpuMode::Auto,
@@ -395,98 +397,6 @@ async fn test_engine_timeout_stopping() {
 
     assert_eq!(res.status, "Timeout");
     let _ = tokio::fs::remove_dir_all(tmp_dir).await;
-}
-
-#[test]
-fn test_trim_terminal_buffer() {
-    use benchhub_core::logging::trim_terminal_buffer;
-
-    let mut buf = String::new();
-    for i in 1..=500 {
-        buf.push_str(&format!("Line number {}\n", i));
-    }
-
-    // Limit to 50 lines and 2000 bytes
-    trim_terminal_buffer(&mut buf, 50, 2000);
-    assert!(buf.lines().count() <= 50);
-    assert!(buf.len() <= 2000);
-    assert!(buf.ends_with("Line number 500\n"));
-}
-
-#[test]
-fn test_read_last_lines_empty_and_nonexistent() {
-    use benchhub_core::logging::read_last_lines;
-
-    let non_existent = Path::new("/tmp/non_existent_file_12345.log");
-    let result =
-        read_last_lines(non_existent, 100).expect("Should handle non-existent file gracefully");
-    assert_eq!(result, "");
-
-    let tmp_file = std::env::temp_dir().join("benchhub_empty_test.log");
-    std::fs::write(&tmp_file, "").expect("Failed to write empty file");
-    let result = read_last_lines(&tmp_file, 100).expect("Should handle empty file");
-    assert_eq!(result, "");
-    let _ = std::fs::remove_file(tmp_file);
-}
-
-#[test]
-fn test_read_last_lines_tail_limiting() {
-    use benchhub_core::logging::read_last_lines;
-
-    let tmp_file = std::env::temp_dir().join(format!(
-        "benchhub_tail_test_{}.log",
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-
-    let mut content = String::new();
-    for i in 1..=20 {
-        content.push_str(&format!("Line {}\n", i));
-    }
-    std::fs::write(&tmp_file, content).expect("Failed to write test lines");
-
-    let last_5 = read_last_lines(&tmp_file, 5).expect("Failed to read last 5 lines");
-    let lines: Vec<&str> = last_5.lines().collect();
-    assert_eq!(lines.len(), 5);
-    assert_eq!(lines[0], "Line 16");
-    assert_eq!(lines[4], "Line 20");
-
-    let last_50 = read_last_lines(&tmp_file, 50).expect("Failed to read last 50 lines");
-    let lines_50: Vec<&str> = last_50.lines().collect();
-    assert_eq!(lines_50.len(), 20);
-    assert_eq!(lines_50[0], "Line 1");
-    assert_eq!(lines_50[19], "Line 20");
-
-    let _ = std::fs::remove_file(tmp_file);
-}
-
-#[test]
-fn test_read_last_lines_large_file() {
-    use benchhub_core::logging::read_last_lines;
-
-    let tmp_file = std::env::temp_dir().join(format!(
-        "benchhub_large_test_{}.log",
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-
-    let mut content = String::new();
-    for i in 1..=5000 {
-        content.push_str(&format!("Log entry line number {}\n", i));
-    }
-    std::fs::write(&tmp_file, content).expect("Failed to write large test log");
-
-    let last_100 = read_last_lines(&tmp_file, 100).expect("Failed to read last 100 lines");
-    let lines: Vec<&str> = last_100.lines().collect();
-    assert_eq!(lines.len(), 100);
-    assert_eq!(lines[0], "Log entry line number 4901");
-    assert_eq!(lines[99], "Log entry line number 5000");
-
-    let _ = std::fs::remove_file(tmp_file);
 }
 
 #[tokio::test]
@@ -739,6 +649,85 @@ async fn test_install_version_cancellation_rolls_back() {
     );
 
     let _ = tokio::fs::remove_dir_all(tmp_dir).await;
+}
+
+#[tokio::test]
+async fn test_failed_reinstall_restores_backup_left_by_interrupted_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = BenchmarkEngine::new(tmp.path().to_path_buf());
+    let bench_dir = tmp.path().join("runners/backup_test");
+
+    // State after a crash in the middle of a reinstall: only the hidden backup is complete.
+    let backup = bench_dir.join(".1.0.0.install-backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join(".successfully-installed"), "").unwrap();
+    std::fs::write(backup.join("payload"), "working copy").unwrap();
+    std::fs::create_dir_all(bench_dir.join("1.0.0")).unwrap();
+    assert!(
+        !engine.is_version_installed_async("backup_test", "").await,
+        "A backup must not count as an installed version"
+    );
+
+    let profile = BenchmarkProfile {
+        id: "backup_test".to_string(),
+        name: "Backup Test".to_string(),
+        category: "Test".to_string(),
+        download_cmd: Some("exit 3".to_string()),
+        ..Default::default()
+    };
+    engine
+        .install_version(&profile, "1.0.0", |_| {})
+        .await
+        .expect_err("Install command fails on purpose");
+
+    assert!(
+        engine
+            .is_version_installed_async("backup_test", "1.0.0")
+            .await
+    );
+    let restored = std::fs::read_to_string(bench_dir.join("1.0.0/payload")).unwrap();
+    assert_eq!(restored, "working copy");
+}
+
+#[tokio::test]
+async fn test_run_stays_bounded_after_process_closes_its_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = BenchmarkEngine::new(tmp.path().to_path_buf());
+    let runner_dir = tmp.path().join("runners/silent_mock/1.0");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    std::fs::write(
+        runner_dir.join("run.sh"),
+        "#!/bin/sh\nexec >&- 2>&-\nsleep 20\n",
+    )
+    .unwrap();
+
+    let profile = BenchmarkProfile {
+        id: "silent_mock".to_string(),
+        name: "Silent Mock".to_string(),
+        category: "Test".to_string(),
+        run_cmd: "./run.sh".to_string(),
+        ..Default::default()
+    };
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let started = std::time::Instant::now();
+    let res = engine
+        .run_version_custom(
+            &profile,
+            "1.0",
+            benchhub_core::engine::RunOverrides {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            rx,
+            None,
+            GpuMode::Auto,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, "Timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[tokio::test]

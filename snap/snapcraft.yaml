@@ -66,6 +66,14 @@ parts:
       if [ -f "$CRAFT_PRIME/usr/lib/x86_64-linux-gnu/ceph/libceph-common.so.2" ]; then
         ln -sf ceph/libceph-common.so.2 "$CRAFT_PRIME/usr/lib/x86_64-linux-gnu/libceph-common.so.2"
       fi
+      # The Ubuntu 7-Zip wrappers call /usr/lib/7zip by absolute path, which does not exist inside the snap
+      for tool in 7z 7za 7zr; do
+        if [ -f "$CRAFT_PRIME/usr/lib/7zip/$tool" ]; then
+          rm -f "$CRAFT_PRIME/usr/bin/$tool"
+          printf '#!/bin/sh\nexec "$SNAP/usr/lib/7zip/%s" "$@"\n' "$tool" > "$CRAFT_PRIME/usr/bin/$tool"
+          chmod 755 "$CRAFT_PRIME/usr/bin/$tool"
+        fi
+      done
 
 apps:
   benchhub:
@@ -89,4 +97,6 @@ apps:
       - desktop-legacy
       - home
       - network
+      # The Geekbench score relay listens on a loopback TCP port.
+      - network-bind
       - hardware-observe

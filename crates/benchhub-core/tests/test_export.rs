@@ -76,6 +76,20 @@ fn test_generate_comparison_svg_validity() {
 }
 
 #[test]
+fn test_comparison_svg_splits_long_hardware_summary() {
+    let mut run = create_mock_run(1, "7-Zip", 45000.0, "CPU");
+    run.system_info_summary =
+        "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics | NVIDIA GPU + AMD Radeon GPU | openSUSE Tumbleweed 7.3.10"
+            .to_string();
+    let svg = generate_comparison_svg(&[run]);
+
+    // A single 100-character line would run far beyond its 220 px column.
+    assert!(!svg.contains("Graphics | NVIDIA GPU"));
+    assert!(svg.contains("AMD Ryzen 7 7840HS"));
+    assert!(svg.contains("NVIDIA GPU + AMD Radeon GPU"));
+}
+
+#[test]
 fn test_export_comparison_png_file_creation() {
     let run1 = create_mock_run(1, "7-Zip", 45000.0, "CPU");
     let run2 = create_mock_run(2, "7-Zip", 48500.0, "CPU");

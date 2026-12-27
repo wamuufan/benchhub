@@ -4,7 +4,7 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{fontdb, Options, Tree};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 type ValFn<'a> = Box<dyn Fn(&RunResult) -> (String, bool, bool) + 'a>;
 
@@ -16,6 +16,44 @@ fn format_throttle_cell(raw: &str) -> (String, bool, bool) {
         "None".to_string()
     };
     (s, has_throttle, false)
+}
+
+/// Longest value that fits a comparison column at the regular font size.
+const MAX_CELL_CHARS: usize = 30;
+/// Longest line that fits a comparison column at the reduced two-line font size.
+const MAX_SMALL_LINE_CHARS: usize = 38;
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut short: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}
+
+/// Splits a long cell value into two short lines, preferring the `CPU | GPU | OS` separators.
+fn split_cell_text(text: &str) -> (String, String) {
+    let (first, second) = match text.split_once(" | ") {
+        Some((head, tail)) => (head.to_string(), tail.to_string()),
+        None => {
+            let split_at = text
+                .char_indices()
+                .take(MAX_SMALL_LINE_CHARS)
+                .filter(|(_, c)| c.is_whitespace())
+                .map(|(i, _)| i)
+                .last()
+                .unwrap_or(text.len());
+            (
+                text[..split_at].to_string(),
+                text[split_at..].trim().to_string(),
+            )
+        }
+    };
+    (
+        truncate_with_ellipsis(&first, MAX_SMALL_LINE_CHARS),
+        truncate_with_ellipsis(&second, MAX_SMALL_LINE_CHARS),
+    )
 }
 
 /// Generates an SVG string representation of the comparison matrix for N runs
@@ -215,11 +253,22 @@ pub fn generate_comparison_svg(runs: &[RunResult]) -> String {
                     val_color
                 };
 
-                svg.push_str(&format!(
-                    r##"    <text x="{center_x}" y="23" class="val-text" fill="{fill}">{}</text>
+                if val_str.chars().count() <= MAX_CELL_CHARS {
+                    svg.push_str(&format!(
+                        r##"    <text x="{center_x}" y="23" class="val-text" fill="{fill}">{}</text>
 "##,
-                    escape_xml(&val_str)
-                ));
+                        escape_xml(&val_str)
+                    ));
+                } else {
+                    let (line_1, line_2) = split_cell_text(&val_str);
+                    svg.push_str(&format!(
+                        r##"    <text x="{center_x}" y="15" class="val-text" fill="{fill}" style="font-size: 9px;">{}</text>
+    <text x="{center_x}" y="28" class="val-text" fill="{fill}" style="font-size: 9px;">{}</text>
+"##,
+                        escape_xml(&line_1),
+                        escape_xml(&line_2)
+                    ));
+                }
             }
 
             svg.push_str("</g>\n");
@@ -445,15 +494,13 @@ pub fn export_comparison_png(runs: &[RunResult]) -> Result<PathBuf, String> {
 
     let svg_str = generate_comparison_svg(runs);
 
-    static FONT_DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
-    let font_db = FONT_DB.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
+    // Exports are rare: load the system font index on demand instead of pinning it in the
+    // long-running daemon for the rest of the session.
+    let mut font_db = fontdb::Database::new();
+    font_db.load_system_fonts();
 
     let opt = Options {
-        fontdb: Arc::clone(font_db),
+        fontdb: Arc::new(font_db),
         font_family: "sans-serif".to_string(),
         ..Options::default()
     };

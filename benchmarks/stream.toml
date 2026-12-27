@@ -10,6 +10,83 @@ run_cmd = "./stream"
 run_args = []
 download_cmd = "(wget --progress=bar:force:noscroll -c https://raw.githubusercontent.com/jeffhammond/STREAM/master/stream.c -O stream.c || wget --progress=bar:force:noscroll -c https://www.cs.virginia.edu/stream/FTP/Code/stream.c -O stream.c) && (if command -v gcc >/dev/null 2>&1; then gcc -O3 -fopenmp -DSTREAM_ARRAY_SIZE=80000000 -DNTIMES=10 stream.c -o stream; elif [ -x /app/bin/stream-standard ]; then cp -f /app/bin/stream-standard ./stream; else exit 127; fi) && chmod +x stream"
 
+# STREAM takes no arguments: the STREAM_* values are compile-time macros, so the runner is rebuilt
+# with gcc whenever they change (see the `stream` adapter).
+
+[[options]]
+id = "array_size"
+label = "Array size"
+help = "Elements per array. Three arrays of 8 bytes per element are used; they should be far larger than the CPU cache. Changes rebuild STREAM with gcc."
+kind = "number"
+default = "80000000"
+min = 1000000
+max = 1000000000
+env = { STREAM_ARRAY_SIZE = "{value}" }
+
+[[options]]
+id = "iterations"
+label = "Iterations"
+help = "The best iteration counts. Changes rebuild STREAM with gcc."
+kind = "number"
+default = "10"
+min = 2
+max = 1000
+env = { STREAM_NTIMES = "{value}" }
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "Empty uses every CPU thread."
+kind = "number"
+min = 1
+max = 1024
+env = { OMP_NUM_THREADS = "{value}" }
+
+[[options]]
+id = "data_type"
+label = "Data type"
+default = "double"
+choices = [
+    { value = "double", label = "64-bit (double)" },
+    { value = "float", label = "32-bit (float)" },
+]
+env = { STREAM_TYPE = "{value}" }
+
+[[options]]
+id = "offset"
+label = "Array offset"
+help = "Extra elements between the arrays. Changes rebuild STREAM with gcc."
+kind = "number"
+default = "0"
+min = 0
+max = 1000000
+advanced = true
+env = { STREAM_OFFSET = "{value}" }
+
+[[options]]
+id = "thread_binding"
+label = "Thread binding"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "spread", label = "Spread out" },
+    { value = "close", label = "Close together" },
+    { value = "false", label = "Off" },
+]
+env = { OMP_PROC_BIND = "{value}" }
+
+[[options]]
+id = "thread_places"
+label = "Thread placement"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "cores", label = "Physical cores" },
+    { value = "threads", label = "Hardware threads" },
+    { value = "sockets", label = "CPU sockets" },
+]
+env = { OMP_PLACES = "{value}" }
+
 [[versions]]
 version = "Standard"
 download_size = "~50 KB"
@@ -21,6 +98,7 @@ score_unit = "MB/s"
 
 [[versions]]
 version = "Compact"
+option_defaults = { array_size = "20000000" }
 download_size = "~50 KB"
 download_cmd = "(wget --progress=bar:force:noscroll -c https://raw.githubusercontent.com/jeffhammond/STREAM/master/stream.c -O stream.c || wget --progress=bar:force:noscroll -c https://www.cs.virginia.edu/stream/FTP/Code/stream.c -O stream.c) && (if command -v gcc >/dev/null 2>&1; then gcc -O3 -fopenmp -DSTREAM_ARRAY_SIZE=20000000 -DNTIMES=10 stream.c -o stream; elif [ -x /app/bin/stream-compact ]; then cp -f /app/bin/stream-compact ./stream; else exit 127; fi) && chmod +x stream"
 run_cmd = "./stream"
@@ -30,6 +108,7 @@ score_unit = "MB/s"
 
 [[versions]]
 version = "Extended"
+option_defaults = { array_size = "160000000" }
 download_size = "~50 KB"
 download_cmd = "(wget --progress=bar:force:noscroll -c https://raw.githubusercontent.com/jeffhammond/STREAM/master/stream.c -O stream.c || wget --progress=bar:force:noscroll -c https://www.cs.virginia.edu/stream/FTP/Code/stream.c -O stream.c) && (if command -v gcc >/dev/null 2>&1; then gcc -O3 -fopenmp -mcmodel=medium -DSTREAM_ARRAY_SIZE=160000000 -DNTIMES=10 stream.c -o stream; elif [ -x /app/bin/stream-extended ]; then cp -f /app/bin/stream-extended ./stream; else exit 127; fi) && chmod +x stream"
 run_cmd = "./stream"

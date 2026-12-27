@@ -2,10 +2,14 @@
 //!
 //! Synchronizes KDE Plasma (Breeze) and GNOME/GTK (Libadwaita) color schemes
 //! with the Leptos CSR frontend, persists overrides cleanly through `benchhubd`
-//! (`AppSettings.theme`), and performs live 2500ms + focus polling.
+//! (`AppSettings.theme`), and performs live 2500ms + focus polling while the window is visible.
 
+use crate::components::set_if_changed;
 use crate::tauri_bridge;
-use benchhub_types::{SystemThemeInfo, ThemeSettings};
+use benchhub_types::{
+    SystemThemeInfo, ThemeSettings, DEFAULT_ACCENT_COLOR, DEFAULT_CARD_BG, DEFAULT_TEXT_PRIMARY,
+    DEFAULT_WINDOW_BG,
+};
 use leptos::prelude::*;
 
 /// Sanitizes a string into a strict 7-character `#rrggbb` hex color.
@@ -48,7 +52,7 @@ pub async fn sleep_ms(ms: i32) {
 #[derive(Clone, Copy)]
 pub struct ThemeState {
     pub sys_theme_info: RwSignal<SystemThemeInfo>,
-    pub theme_mode: RwSignal<String>, // "system", "dark", "light"
+    pub theme_mode: RwSignal<String>, // "auto", "dark", "light"
     pub custom_theme_enabled: RwSignal<bool>,
     pub custom_accent_color: RwSignal<String>,
     pub custom_window_bg: RwSignal<String>,
@@ -75,18 +79,47 @@ impl ThemeState {
 
     /// Applies daemon-stored `ThemeSettings` into reactive GUI signals.
     pub fn apply_settings(&self, theme: &ThemeSettings) {
-        self.theme_mode.set(theme.mode.clone());
-        self.custom_theme_enabled.set(theme.custom_enabled);
-        self.custom_accent_color
-            .set(to_valid_hex_7(&theme.custom_accent, "#3584e4"));
-        self.custom_window_bg
-            .set(to_valid_hex_7(&theme.custom_window_bg, "#242424"));
-        self.custom_card_bg
-            .set(to_valid_hex_7(&theme.custom_card_bg, "#303030"));
-        self.custom_text_color
-            .set(to_valid_hex_7(&theme.custom_text, "#ffffff"));
-        self.ui_scale
-            .set(scale_float_to_percent_str(theme.ui_scale));
+        set_if_changed(self.theme_mode, theme.mode.clone());
+        set_if_changed(self.custom_theme_enabled, theme.custom_enabled);
+        for (signal, value, fallback) in [
+            (
+                self.custom_accent_color,
+                &theme.custom_accent,
+                DEFAULT_ACCENT_COLOR,
+            ),
+            (
+                self.custom_window_bg,
+                &theme.custom_window_bg,
+                DEFAULT_WINDOW_BG,
+            ),
+            (self.custom_card_bg, &theme.custom_card_bg, DEFAULT_CARD_BG),
+            (
+                self.custom_text_color,
+                &theme.custom_text,
+                DEFAULT_TEXT_PRIMARY,
+            ),
+        ] {
+            set_if_changed(signal, to_valid_hex_7(value, fallback));
+        }
+        set_if_changed(self.ui_scale, scale_float_to_percent_str(theme.ui_scale));
+    }
+
+    /// Publishes the selected scale as `--ui-scale` on `<html>`, whose font size every `rem`-based
+    /// dimension derives from. A variable set on a descendant element would not reach it.
+    pub fn apply_ui_scale_to_document(&self) {
+        let factor = match self.ui_scale.get().as_str() {
+            "90" => "0.9",
+            "110" => "1.1",
+            "125" => "1.25",
+            "150" => "1.5",
+            _ => "1",
+        };
+        if let Some(root) = web_sys::window()
+            .and_then(|win| win.document())
+            .and_then(|doc| doc.document_element())
+        {
+            let _ = root.set_attribute("style", &format!("--ui-scale: {factor};"));
+        }
     }
 
     /// Serializes current UI theme signals back into `ThemeSettings` for daemon persistence.
@@ -117,9 +150,16 @@ impl ThemeState {
         let sys_info = self.sys_theme_info;
         let theme_mode = self.theme_mode;
         let custom_enabled = self.custom_theme_enabled;
+        // Nobody can see a theme change while the window is minimized or on another desktop.
+        let is_hidden = || {
+            web_sys::window()
+                .and_then(|win| win.document())
+                .is_some_and(|doc| doc.hidden())
+        };
         let is_system_active = move || {
-            let mode = theme_mode.get_untracked();
-            (mode == "system" || mode == "auto") && !custom_enabled.get_untracked()
+            theme_mode.with_untracked(|mode| mode == "auto")
+                && !custom_enabled.get_untracked()
+                && !is_hidden()
         };
 
         // Immediate fetch on mount
@@ -232,50 +272,40 @@ impl ThemeState {
                 _ => info.is_dark,
             };
 
-            let (w_bg, v_bg, c_bg, text_p, text_s, border) =
-                if self.theme_mode.get() == "system" || effective_dark == info.is_dark {
-                    (
-                        info.window_bg,
-                        info.view_bg,
-                        info.card_bg,
-                        info.text_primary,
-                        info.text_secondary,
-                        info.border_color,
-                    )
-                } else if effective_dark {
-                    (
-                        "#232629".to_string(),
-                        "#1b1e20".to_string(),
-                        "#31363b".to_string(),
-                        "#eff0f1".to_string(),
-                        "#bdc3c7".to_string(),
-                        "rgba(255, 255, 255, 0.12)".to_string(),
-                    )
-                } else {
-                    (
-                        "#eff0f1".to_string(),
-                        "#fcfcfc".to_string(),
-                        "#ffffff".to_string(),
-                        "#232629".to_string(),
-                        "#6e747b".to_string(),
-                        "rgba(0, 0, 0, 0.12)".to_string(),
-                    )
-                };
+            let (w_bg, v_bg, c_bg, text_p, text_s, border) = if effective_dark == info.is_dark {
+                (
+                    info.window_bg,
+                    info.view_bg,
+                    info.card_bg,
+                    info.text_primary,
+                    info.text_secondary,
+                    info.border_color,
+                )
+            } else if effective_dark {
+                (
+                    "#232629".to_string(),
+                    "#1b1e20".to_string(),
+                    "#31363b".to_string(),
+                    "#eff0f1".to_string(),
+                    "#bdc3c7".to_string(),
+                    "rgba(255, 255, 255, 0.12)".to_string(),
+                )
+            } else {
+                (
+                    "#eff0f1".to_string(),
+                    "#fcfcfc".to_string(),
+                    "#ffffff".to_string(),
+                    "#232629".to_string(),
+                    "#6e747b".to_string(),
+                    "rgba(0, 0, 0, 0.12)".to_string(),
+                )
+            };
             (w_bg, v_bg, c_bg, info.accent_color, text_p, text_s, border)
         };
 
-        let factor = match self.ui_scale.get().as_str() {
-            "90" => "0.9",
-            "100" => "1.0",
-            "110" => "1.1",
-            "125" => "1.25",
-            "150" => "1.5",
-            _ => "1.0",
-        };
-
         format!(
-            "--ui-scale: {}; --window-bg: {}; --view-bg: {}; --card-bg: {}; --accent-color: {}; --text-primary: {}; --text-secondary: {}; --card-border: {}; background: {}; color: {};",
-            factor, w_bg, v_bg, c_bg, acc, text_p, text_s, border, w_bg, text_p
+            "--window-bg: {}; --view-bg: {}; --card-bg: {}; --accent-color: {}; --text-primary: {}; --text-secondary: {}; --card-border: {}; background: {}; color: {};",
+            w_bg, v_bg, c_bg, acc, text_p, text_s, border, w_bg, text_p
         )
     }
 }

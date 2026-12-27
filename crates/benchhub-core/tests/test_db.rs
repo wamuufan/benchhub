@@ -626,6 +626,67 @@ fn test_database_creation_and_schema_initialization() {
 }
 
 #[test]
+fn test_history_search_matches_run_id() {
+    let dir = tempdir().unwrap();
+    let db = Db::new(dir.path().join("search_id.sqlite")).unwrap();
+    let _first = db
+        .insert_run(&create_mock_run(0, "cray", "Render", Some(1.0), 0))
+        .unwrap();
+    let second = db
+        .insert_run(&create_mock_run(0, "stream", "Memory", Some(2.0), 1))
+        .unwrap();
+
+    for query in [format!("#{second}"), second.to_string()] {
+        let found = db
+            .get_filtered_history(&query, "all", "all", "all", HistorySortOrder::DateDesc)
+            .unwrap();
+        assert_eq!(found.len(), 1, "query {query:?}");
+        assert_eq!(found[0].id, second);
+    }
+
+    // The extra ID condition must not bypass the remaining filters.
+    let filtered = db
+        .get_filtered_history(
+            &second.to_string(),
+            "Render",
+            "all",
+            "all",
+            HistorySortOrder::DateDesc,
+        )
+        .unwrap();
+    assert!(filtered.is_empty());
+}
+
+#[test]
+fn test_reopening_legacy_database_keeps_newer_metrics() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("legacy_default.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                benchmark_id TEXT NOT NULL,
+                score REAL,
+                timestamp INTEGER NOT NULL,
+                avg_temp REAL NOT NULL DEFAULT 0.0
+            );",
+        )
+        .unwrap();
+
+    let id = {
+        let db = Db::new(path.clone()).unwrap();
+        let mut run = create_mock_run(0, "7zip", "CPU", None, 0);
+        run.avg_cpu_temp = 71.0;
+        db.insert_run(&run).unwrap()
+    };
+
+    let reopened = Db::new(path).unwrap();
+    let run = reopened.get_run_by_id(id).unwrap().unwrap();
+    assert_eq!(run.avg_cpu_temp, 71.0);
+}
+
+#[test]
 fn test_insert_query_and_delete_single_run() {
     let dir = tempdir().expect("Failed to create tempdir");
     let db_path = dir.path().join("test_crud.sqlite");
@@ -701,10 +762,8 @@ fn test_telemetry_samples_insertion_and_clear_history() {
         gpu_throttle: "none".to_string(),
     };
 
-    db.insert_telemetry_sample(run_id, &sample1)
-        .expect("Failed to insert telemetry sample 1");
-    db.insert_telemetry_sample(run_id, &sample2)
-        .expect("Failed to insert telemetry sample 2");
+    db.insert_telemetry_batch(run_id, &[sample1, sample2])
+        .expect("Failed to insert telemetry samples");
 
     let samples = db
         .get_telemetry_points(run_id)

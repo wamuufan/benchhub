@@ -4,11 +4,280 @@ category = "CPU Render"
 download_size = "~40 MB"
 description = "Multi-threaded H.264, H.265, and AV1 video transcoding and encoding benchmark."
 default_version = "Latest Release"
-score_regex = "fps=\\s*([\\d\\.]+)"
+score_regex = "fps=\\s*([1-9][\\d\\.]*|0\\.0*[1-9]\\d*)"
 score_unit = "fps"
 run_cmd = "./ffmpeg"
 run_args = ["-y", "-f", "lavfi", "-i", "testsrc2=duration=15:size=1920x1080:rate=60", "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-f", "null", "-"]
 download_cmd = "wget --progress=bar:force:noscroll -c https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xf ffmpeg-release-amd64-static.tar.xz --strip-components=1 --wildcards '*/ffmpeg' && rm -f ffmpeg-release-amd64-static.tar.xz && chmod +x ffmpeg"
+
+args_template = [
+    "-y", "-f", "lavfi", "-i", "{source}", "{codec}",
+    "{preset}", "{vp9_deadline}", "{vp9_speed}", "{av1_speed}", "{prores_profile}",
+    "{crf}", "{crf_x265}", "{crf_vp9}", "{crf_av1}", "{qscale}",
+    "{tune}", "{tune_x265}", "{profile}", "{pixel_format}", "{row_mt}", "{threads}", "{gop}",
+    "{extra}", "-f", "null", "-",
+]
+
+[[options]]
+id = "codec"
+label = "Codec"
+help = "Only encoders contained in the downloaded FFmpeg build are listed; it has no GPU encoders."
+default = "libx264"
+choices = [
+    { value = "libx264", label = "H.264 (x264)" },
+    { value = "libx265", label = "H.265 / HEVC (x265)" },
+    { value = "libvpx-vp9", label = "VP9 (libvpx)" },
+    { value = "libaom-av1", label = "AV1 (libaom)" },
+    { value = "prores_ks", label = "ProRes" },
+    { value = "ffv1", label = "FFV1 (lossless)" },
+    { value = "libxvid", label = "MPEG-4 (Xvid)" },
+    { value = "mpeg4", label = "MPEG-4 (native)" },
+]
+args = ["-c:v", "{value}"]
+
+[[options]]
+id = "preset"
+label = "Preset"
+help = "Slower presets compress better and load the CPU for longer."
+default = "medium"
+choices = [
+    { value = "ultrafast" },
+    { value = "superfast" },
+    { value = "veryfast" },
+    { value = "faster" },
+    { value = "fast" },
+    { value = "medium" },
+    { value = "slow" },
+    { value = "slower" },
+    { value = "veryslow" },
+    { value = "placebo" },
+]
+when = { codec = ["libx264", "libx265"] }
+args = ["-preset", "{value}"]
+
+[[options]]
+id = "vp9_deadline"
+label = "Quality mode"
+default = "good"
+choices = [
+    { value = "good", label = "Good" },
+    { value = "best", label = "Best (very slow)" },
+    { value = "realtime", label = "Real time" },
+]
+when = { codec = ["libvpx-vp9"] }
+args = ["-deadline", "{value}"]
+
+[[options]]
+id = "vp9_speed"
+label = "Encoder speed"
+help = "Higher is faster with lower quality."
+kind = "number"
+default = "2"
+min = 0
+max = 8
+when = { codec = ["libvpx-vp9"] }
+args = ["-cpu-used", "{value}"]
+
+[[options]]
+id = "av1_speed"
+label = "Encoder speed"
+help = "Higher is faster with lower quality."
+kind = "number"
+default = "6"
+min = 0
+max = 8
+when = { codec = ["libaom-av1"] }
+args = ["-cpu-used", "{value}"]
+
+[[options]]
+id = "prores_profile"
+label = "ProRes profile"
+default = "3"
+choices = [
+    { value = "0", label = "Proxy" },
+    { value = "1", label = "LT" },
+    { value = "2", label = "Standard" },
+    { value = "3", label = "HQ" },
+]
+when = { codec = ["prores_ks"] }
+args = ["-profile:v", "{value}", "-pix_fmt", "yuv422p10le"]
+
+[[options]]
+id = "crf"
+label = "Quality (CRF)"
+help = "Lower means higher quality and more work."
+kind = "number"
+default = "23"
+min = 0
+max = 51
+when = { codec = ["libx264"] }
+args = ["-crf", "{value}"]
+
+[[options]]
+id = "crf_x265"
+label = "Quality (CRF)"
+help = "Lower means higher quality and more work."
+kind = "number"
+default = "28"
+min = 0
+max = 51
+when = { codec = ["libx265"] }
+args = ["-crf", "{value}"]
+
+[[options]]
+id = "crf_vp9"
+label = "Quality (CRF)"
+help = "Lower means higher quality and more work."
+kind = "number"
+default = "31"
+min = 0
+max = 63
+when = { codec = ["libvpx-vp9"] }
+args = ["-crf", "{value}", "-b:v", "0"]
+
+[[options]]
+id = "crf_av1"
+label = "Quality (CRF)"
+help = "Lower means higher quality and more work."
+kind = "number"
+default = "30"
+min = 0
+max = 63
+when = { codec = ["libaom-av1"] }
+args = ["-crf", "{value}", "-b:v", "0"]
+
+[[options]]
+id = "qscale"
+label = "Quality (quantizer)"
+help = "Lower means higher quality and more work."
+kind = "number"
+default = "4"
+min = 1
+max = 31
+when = { codec = ["libxvid", "mpeg4"] }
+args = ["-q:v", "{value}"]
+
+[[options]]
+id = "resolution"
+label = "Resolution"
+kind = "resolution"
+default = "1920x1080"
+choices = [{ value = "1280x720" }, { value = "1920x1080" }, { value = "2560x1440" }, { value = "3840x2160" }, { value = "7680x4320" }]
+
+[[options]]
+id = "rate"
+label = "Frame rate"
+kind = "number"
+unit = "fps"
+default = "60"
+min = 1
+max = 240
+
+[[options]]
+id = "duration"
+label = "Clip length"
+kind = "number"
+unit = "s"
+default = "15"
+min = 1
+max = 3600
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "Empty lets the encoder decide."
+kind = "number"
+min = 1
+max = 128
+args = ["-threads", "{value}"]
+
+[[options]]
+id = "source"
+label = "Test pattern"
+default = "testsrc2"
+advanced = true
+choices = [
+    { value = "testsrc2", label = "Moving test chart", args = ["testsrc2=duration={duration}:size={resolution}:rate={rate}"] },
+    { value = "smptehdbars", label = "Color bars (static)", args = ["smptehdbars=duration={duration}:size={resolution}:rate={rate}"] },
+    { value = "gradients", label = "Moving gradients", args = ["gradients=duration={duration}:size={resolution}:rate={rate}"] },
+    { value = "mandelbrot", label = "Mandelbrot zoom (complex)", args = ["mandelbrot=size={resolution}:rate={rate}", "-t", "{duration}"] },
+    { value = "life", label = "Game of Life (noisy)", args = ["life=size={resolution}:rate={rate}:mold=10", "-t", "{duration}"] },
+]
+
+[[options]]
+id = "pixel_format"
+label = "Pixel format"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "yuv420p", label = "8-bit 4:2:0" },
+    { value = "yuv420p10le", label = "10-bit 4:2:0" },
+]
+when = { codec = ["libx264", "libx265", "libvpx-vp9", "libaom-av1"] }
+args = ["-pix_fmt", "{value}"]
+
+[[options]]
+id = "profile"
+label = "H.264 profile"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "baseline", label = "Baseline" },
+    { value = "main", label = "Main" },
+    { value = "high", label = "High" },
+]
+when = { codec = ["libx264"], pixel_format = ["yuv420p"] }
+args = ["-profile:v", "{value}"]
+
+[[options]]
+id = "tune"
+label = "Tuning"
+advanced = true
+choices = [
+    { value = "", label = "None" },
+    { value = "film", label = "Film" },
+    { value = "animation", label = "Animation" },
+    { value = "grain", label = "Film grain" },
+    { value = "stillimage", label = "Still image" },
+    { value = "fastdecode", label = "Fast decoding" },
+    { value = "zerolatency", label = "Zero latency" },
+]
+when = { codec = ["libx264"] }
+args = ["-tune", "{value}"]
+
+[[options]]
+id = "tune_x265"
+label = "Tuning"
+advanced = true
+choices = [
+    { value = "", label = "None" },
+    { value = "animation", label = "Animation" },
+    { value = "grain", label = "Film grain" },
+    { value = "fastdecode", label = "Fast decoding" },
+    { value = "zerolatency", label = "Zero latency" },
+]
+when = { codec = ["libx265"] }
+args = ["-tune", "{value}"]
+
+[[options]]
+id = "row_mt"
+label = "Row-based multithreading"
+kind = "toggle"
+default = "true"
+advanced = true
+when = { codec = ["libvpx-vp9", "libaom-av1"] }
+args = ["-row-mt", "1"]
+args_off = ["-row-mt", "0"]
+
+[[options]]
+id = "gop"
+label = "Keyframe interval"
+kind = "number"
+min = 1
+max = 1000
+advanced = true
+when = { codec = ["libx264", "libx265", "libvpx-vp9", "libaom-av1"] }
+args = ["-g", "{value}"]
 
 [[versions]]
 version = "Latest Release"
@@ -16,7 +285,7 @@ download_size = "~40 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xf ffmpeg-release-amd64-static.tar.xz --strip-components=1 --wildcards '*/ffmpeg' && rm -f ffmpeg-release-amd64-static.tar.xz && chmod +x ffmpeg"
 run_cmd = "./ffmpeg"
 run_args = ["-y", "-f", "lavfi", "-i", "testsrc2=duration=15:size=1920x1080:rate=60", "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-f", "null", "-"]
-score_regex = "fps=\\s*([\\d\\.]+)"
+score_regex = "fps=\\s*([1-9][\\d\\.]*|0\\.0*[1-9]\\d*)"
 score_unit = "fps"
 
 [[versions]]
@@ -25,5 +294,5 @@ download_size = "~40 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-6.0.1-amd64-static.tar.xz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls -xf ffmpeg-6.0.1-amd64-static.tar.xz --strip-components=1 --wildcards '*/ffmpeg' && rm -f ffmpeg-6.0.1-amd64-static.tar.xz && chmod +x ffmpeg"
 run_cmd = "./ffmpeg"
 run_args = ["-y", "-f", "lavfi", "-i", "testsrc2=duration=15:size=1920x1080:rate=60", "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-f", "null", "-"]
-score_regex = "fps=\\s*([\\d\\.]+)"
+score_regex = "fps=\\s*([1-9][\\d\\.]*|0\\.0*[1-9]\\d*)"
 score_unit = "fps"

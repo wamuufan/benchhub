@@ -1,8 +1,9 @@
 use benchhub_core::config::{
-    load_settings, save_settings, update_settings, AppSettings, DEFAULT_SAVE_STOPPED_RUNS,
+    load_settings, save_settings, AppSettings, DEFAULT_SAVE_STOPPED_RUNS,
     DEFAULT_SELECTED_GPU_MODE, DEFAULT_TELEMETRY_INTERVAL_MS, DEFAULT_TERMINAL_BUFFER_LINES,
 };
 use benchhub_core::models::GpuMode;
+use benchhub_types::BenchmarkConfig;
 use tempfile::tempdir;
 
 #[test]
@@ -41,6 +42,7 @@ fn test_config_boundary_validations_and_sanitization() {
         custom_runners_dir: String::new(),
         theme: Default::default(),
         disable_telemetry_during_runs: false,
+        benchmark_configs: Default::default(),
     };
 
     settings.sanitize();
@@ -68,6 +70,7 @@ fn test_config_boundary_validations_and_sanitization() {
         custom_runners_dir: String::new(),
         theme: Default::default(),
         disable_telemetry_during_runs: true,
+        benchmark_configs: Default::default(),
     };
 
     upper_settings.sanitize();
@@ -101,6 +104,14 @@ fn test_config_persistence_with_tempfile() {
         custom_runners_dir: String::new(),
         theme: Default::default(),
         disable_telemetry_during_runs: true,
+        benchmark_configs: [(
+            "7zip::24.08".to_string(),
+            BenchmarkConfig {
+                options: [("threads".to_string(), "4".to_string())].into(),
+                extra_args: "-bt".into(),
+            },
+        )]
+        .into(),
     };
 
     save_settings(&config_path, &custom).expect("Failed to save settings");
@@ -108,25 +119,6 @@ fn test_config_persistence_with_tempfile() {
 
     let loaded = load_settings(&config_path);
     assert_eq!(loaded, custom);
-}
-
-#[test]
-fn test_config_atomic_update_helper() {
-    let dir = tempdir().expect("Failed to create tempdir");
-    let config_path = dir.path().join("config_atomic.json");
-
-    let updated = update_settings(&config_path, |s| {
-        s.telemetry_interval_ms = 1000;
-        s.terminal_buffer_lines = 300;
-    })
-    .expect("update_settings failed");
-
-    assert_eq!(updated.telemetry_interval_ms, 1000);
-    assert_eq!(updated.terminal_buffer_lines, 300);
-
-    let reloaded = load_settings(&config_path);
-    assert_eq!(reloaded.telemetry_interval_ms, 1000);
-    assert_eq!(reloaded.terminal_buffer_lines, 300);
 }
 
 #[test]

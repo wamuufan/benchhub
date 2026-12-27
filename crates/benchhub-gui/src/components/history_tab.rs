@@ -7,8 +7,9 @@
 use super::icons::{Icon, IconKind};
 use super::nav_header::AppTab;
 use super::{
-    format_timestamp_local, is_escape_shortcut, is_select_all_shortcut, run_status_badge_class,
-    should_ignore_shortcut, spawn_toast_listener, LocalizedSelect, SelectAllButton, SelectOption,
+    format_timestamp_local, is_escape_shortcut, is_latest_request, is_select_all_shortcut,
+    next_request_seq, run_status_badge_class, should_ignore_shortcut, spawn_toast_listener,
+    LocalizedSelect, SelectAllButton, SelectOption,
 };
 use crate::i18n::{bench_name, t, translate_gpu_mode, translate_status, Language};
 use crate::tauri_bridge;
@@ -126,8 +127,11 @@ pub fn HistoryTab(
     let fetch_seq = RwSignal::new(0u64);
 
     let fetch_history = move || {
-        let seq = fetch_seq.get_untracked().wrapping_add(1);
-        fetch_seq.set(seq);
+        // Also called after awaited deletions, when this tab may already be closed.
+        if fetch_seq.is_disposed() {
+            return;
+        }
+        let seq = next_request_seq(fetch_seq);
         let s = search_query.get_untracked();
         let cat = category_filter.get_untracked();
         let gpu = gpu_mode_filter.get_untracked();
@@ -137,16 +141,27 @@ pub fn HistoryTab(
         leptos::task::spawn_local(async move {
             match tauri_bridge::get_history(&s, &cat, &gpu, &st, sort).await {
                 Ok(list) => {
-                    if fetch_seq.get_untracked() == seq {
+                    if is_latest_request(fetch_seq, seq) {
                         selected_ids.update(|set| retain_existing_selected_ids(set, &list));
                         runs.set(list);
                     }
                 }
                 Err(err) => {
-                    if fetch_seq.get_untracked() == seq {
+                    if is_latest_request(fetch_seq, seq) {
                         status_toast.set(Some((err, true)));
                     }
                 }
+            }
+        });
+    };
+
+    // Query once the user pauses typing instead of once per keystroke
+    let fetch_history_debounced = move || {
+        let seq = next_request_seq(fetch_seq);
+        leptos::task::spawn_local(async move {
+            crate::theme::sleep_ms(200).await;
+            if is_latest_request(fetch_seq, seq) {
+                fetch_history();
             }
         });
     };
@@ -364,7 +379,7 @@ pub fn HistoryTab(
                         prop:value=move || search_query.get()
                         on:input=move |ev| {
                             search_query.set(event_target_value(&ev));
-                            fetch_history();
+                            fetch_history_debounced();
                         }
                     />
 
@@ -451,7 +466,6 @@ pub fn HistoryTab(
                         {move || {
                             let list = runs.get();
                             let l = lang.get();
-                            let selected = selected_ids.get();
                             let unit_s = t(l, "unit_secs");
                             let unit_c = t(l, "unit_celsius");
                             let unit_w = t(l, "unit_watt");
@@ -467,7 +481,10 @@ pub fn HistoryTab(
                             } else {
                                 list.into_iter().map(|run| {
                                     let id = run.id;
-                                    let is_checked = selected.contains(&id);
+                                    // Tracked per row: toggling one run must not rebuild the table.
+                                    let is_checked = Memo::new(move |_| {
+                                        selected_ids.with(|set| set.contains(&id))
+                                    });
                                     let is_methodology = run.is_methodology;
                                     let group_opt = run.group_name.clone();
                                     let display_name = bench_name(l, &run.benchmark_id, &run.benchmark_id).to_string();
@@ -495,13 +512,13 @@ pub fn HistoryTab(
                                     view! {
                                         <tr
                                             class="history-row"
-                                            class:selected=is_checked
+                                            class:selected=move || is_checked.get()
                                             on:click=move |_| on_toggle_row(id)
                                         >
                                             <td>
                                                 <div style="display: flex; align-items: center; gap: 0.4rem; white-space: nowrap;">
                                                     <span>{format!("#{}", id)}</span>
-                                                    {is_checked.then(|| view! {
+                                                    {move || is_checked.get().then(|| view! {
                                                         <span
                                                             class="badge badge-selected"
                                                             title=t(l, "history_row_selected_badge")
@@ -526,7 +543,11 @@ pub fn HistoryTab(
                                                     }}
                                                 </div>
                                             </td>
-                                            <td>{version_display}</td>
+                                            <td>
+                                                <div class="history-version" title=version_display.clone()>
+                                                    {version_display.clone()}
+                                                </div>
+                                            </td>
                                             <td>
                                                 <span class="badge badge-info">{gpu_display}</span>
                                             </td>

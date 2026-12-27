@@ -1,8 +1,8 @@
 use benchhub_core::db::Db;
 use benchhub_daemon::{load_daemon_profiles, serve_unix_socket, DaemonRuntime};
 use benchhub_types::{
-    AppSettings, DaemonEvent, DaemonPayload, DaemonRequest, DaemonResponse, GpuMode,
-    HistorySortOrder, QueueItem, RunResult,
+    AppSettings, BenchmarkConfig, DaemonEvent, DaemonPayload, DaemonRequest, DaemonResponse,
+    GpuMode, HistorySortOrder, QueueItem, RunResult,
 };
 use std::path::Path;
 use tempfile::TempDir;
@@ -106,14 +106,12 @@ async fn test_daemon_ipc_basic_rpcs_and_settings_and_queue() {
         id: "7zip".to_string(),
         version: "24.08".to_string(),
         gpu_mode: GpuMode::Auto,
-        custom_args: None,
         duration_secs_override: None,
     };
     let item2 = QueueItem {
         id: "furmark".to_string(),
         version: "vulkan".to_string(),
         gpu_mode: GpuMode::NvidiaDgpu,
-        custom_args: None,
         duration_secs_override: Some(60),
     };
     let q_resp1 = rpc_call(&sock, DaemonRequest::EnqueueItem(item1.clone()))
@@ -152,28 +150,29 @@ async fn test_daemon_ipc_basic_rpcs_and_settings_and_queue() {
         DaemonPayload::Queue(ref q) if q.len() == 2 && q[0].id == "7zip" && q[1].id == "furmark"
     ));
 
-    let bad_batch_item = QueueItem {
-        id: "7zip".to_string(),
-        version: "24.08".to_string(),
-        gpu_mode: GpuMode::Auto,
-        custom_args: Some("-y ; rm -rf /".to_string()),
-        duration_secs_override: None,
+    let unknown_item = QueueItem {
+        id: "unknown".to_string(),
+        ..item1.clone()
     };
-    let bad_set_resp = rpc_call(&sock, DaemonRequest::SetQueue(vec![bad_batch_item])).await;
+    let bad_set_resp = rpc_call(&sock, DaemonRequest::SetQueue(vec![unknown_item.clone()])).await;
     assert!(!bad_set_resp.ok);
+    let bad_resp = rpc_call(&sock, DaemonRequest::EnqueueItem(unknown_item)).await;
+    assert!(!bad_resp.ok);
 
     let _ = rpc_call(&sock, DaemonRequest::ClearQueue).await;
 
-    // 5. Reject unsafe custom args in EnqueueItem
-    let bad_item = QueueItem {
+    // 5. Benchmark settings are validated against the manifest
+    let set_config = |threads: &str, extra: &str| DaemonRequest::SetBenchmarkConfig {
         id: "7zip".to_string(),
         version: "24.08".to_string(),
-        gpu_mode: GpuMode::Auto,
-        custom_args: Some("-y ; rm -rf /".to_string()),
-        duration_secs_override: None,
+        config: BenchmarkConfig {
+            options: [("threads".to_string(), threads.to_string())].into(),
+            extra_args: extra.to_string(),
+        },
     };
-    let bad_resp = rpc_call(&sock, DaemonRequest::EnqueueItem(bad_item)).await;
-    assert!(!bad_resp.ok);
+    assert!(!rpc_call(&sock, set_config("4", "-y ; rm -rf /")).await.ok);
+    assert!(!rpc_call(&sock, set_config("many", "")).await.ok);
+    assert!(rpc_call(&sock, set_config("4", "")).await.ok);
 
     // 6. GetEulaText
     let eula_resp = rpc_call(

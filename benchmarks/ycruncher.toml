@@ -10,6 +10,98 @@ run_cmd = "./y-cruncher"
 run_args = ["pause:0", "skip-warnings", "bench", "500m", "-od:0"]
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/Mysticial/y-cruncher/releases/download/v0.8.7.9547/y-cruncher.v0.8.7.9547-static.tar.xz -O ycruncher.tar.xz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls --exclude='Custom Formulas*' --exclude='*Digits*' -xf ycruncher.tar.xz --strip-components=1 && rm -f ycruncher.tar.xz && ln -sf y-cruncher ycruncher && chmod +x y-cruncher ycruncher"
 
+args_template = [
+    "pause:0", "skip-warnings", "{priority}", "{constant}", "{smt}", "{threads}", "{framework}", "{allocator}",
+    "{extra}", "-od:0",
+]
+
+[[options]]
+id = "constant"
+label = "Constant"
+default = "pi"
+choices = [
+    { value = "pi", label = "Pi", args = ["bench", "{digits}"] },
+    { value = "e", label = "e (Euler's number)" },
+    { value = "sqrt:2", label = "Square root of 2" },
+    { value = "phi", label = "Golden ratio" },
+    { value = "log:2", label = "Logarithm of 2" },
+    { value = "zeta(3)", label = "Zeta(3) (Apery's constant)" },
+    { value = "catalan", label = "Catalan's constant" },
+    { value = "lemniscate", label = "Lemniscate constant" },
+    { value = "gamma", label = "Euler-Mascheroni constant (slow)" },
+]
+args = ["custom", "{value}", "-dec:{digits}", "-hex:0"]
+
+[[options]]
+id = "digits"
+label = "Decimal digits"
+help = "Every doubling roughly doubles run time and memory use."
+default = "500m"
+choices = [
+    { value = "25m", label = "25 million" },
+    { value = "50m", label = "50 million" },
+    { value = "100m", label = "100 million" },
+    { value = "250m", label = "250 million" },
+    { value = "500m", label = "500 million" },
+    { value = "1b", label = "1 billion" },
+    { value = "2.5b", label = "2.5 billion" },
+    { value = "5b", label = "5 billion" },
+    { value = "10b", label = "10 billion" },
+]
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "Empty uses every CPU thread."
+kind = "number"
+min = 1
+max = 1024
+args = ["-TD:{value}"]
+
+[[options]]
+id = "smt"
+label = "Use SMT / Hyper-Threading"
+kind = "toggle"
+default = "true"
+args_off = ["-noSMT"]
+
+[[options]]
+id = "framework"
+label = "Parallel framework"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "none", label = "None (single-threaded)" },
+    { value = "spawn", label = "Thread spawn" },
+    { value = "cppasync", label = "C++ async" },
+    { value = "taskqueue", label = "Task queue" },
+    { value = "pushpool", label = "Push pool" },
+]
+args = ["-PF:{value}"]
+
+[[options]]
+id = "allocator"
+label = "Memory allocator"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "malloc" },
+    { value = "mmap" },
+    { value = "interleave", label = "NUMA interleave" },
+]
+args = ["-MA:{value}"]
+
+[[options]]
+id = "priority"
+label = "Process priority"
+advanced = true
+choices = [
+    { value = "", label = "Automatic" },
+    { value = "0", label = "Normal" },
+    { value = "-1", label = "Low" },
+]
+args = ["priority:{value}"]
+
 [[versions]]
 version = "500M"
 download_size = "~35 MB"
@@ -21,6 +113,7 @@ score_unit = "s (lower is better)"
 
 [[versions]]
 version = "25M"
+option_defaults = { digits = "25m" }
 download_size = "~35 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/Mysticial/y-cruncher/releases/download/v0.8.7.9547/y-cruncher.v0.8.7.9547-static.tar.xz -O ycruncher.tar.xz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls --exclude='Custom Formulas*' --exclude='*Digits*' -xf ycruncher.tar.xz --strip-components=1 && rm -f ycruncher.tar.xz && ln -sf y-cruncher ycruncher && chmod +x y-cruncher ycruncher"
 run_cmd = "./y-cruncher"
@@ -30,6 +123,7 @@ score_unit = "s (lower is better)"
 
 [[versions]]
 version = "1B"
+option_defaults = { digits = "1b" }
 download_size = "~35 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://github.com/Mysticial/y-cruncher/releases/download/v0.8.7.9547/y-cruncher.v0.8.7.9547-static.tar.xz -O ycruncher.tar.xz && tar --no-same-owner --no-same-permissions --no-xattrs --no-acls --exclude='Custom Formulas*' --exclude='*Digits*' -xf ycruncher.tar.xz --strip-components=1 && rm -f ycruncher.tar.xz && ln -sf y-cruncher ycruncher && chmod +x y-cruncher ycruncher"
 run_cmd = "./y-cruncher"

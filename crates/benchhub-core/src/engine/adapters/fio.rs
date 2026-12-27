@@ -9,6 +9,9 @@ use regex::Regex;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// Scratch file name used by every `--filename` argument in `benchmarks/fio.toml`.
+const FIO_TEST_FILE: &str = "benchhub_fio_testfile";
+
 /// Parses `fio` bandwidth (`bw=...` / `BW=...`) and normalizes `GiB/s`, `GB/s`, `KiB/s`, `KB/s`
 /// into `MB/s` (`MiB/s`-equivalent) when `fio` auto-scales units away from `MiB/s`.
 pub fn parse_fio_scaled_bandwidth_mb_s(output: &str) -> Option<f64> {
@@ -53,44 +56,40 @@ pub fn parse_fio_scaled_bandwidth_mb_s(output: &str) -> Option<f64> {
 pub struct FioAdapter;
 
 impl BenchmarkAdapter for FioAdapter {
-    fn apply_duration_override(
-        &self,
-        profile: &BenchmarkProfile,
-        version: &str,
-        custom_args: Option<&[String]>,
-        duration_secs_override: Option<u64>,
-    ) -> Option<Vec<String>> {
-        let Some(secs) = duration_secs_override.filter(|&d| d > 0) else {
-            return custom_args.map(|args| args.to_vec());
-        };
-
-        let base = match custom_args {
-            Some(args) => args.to_vec(),
-            None => profile.for_version(version).run_args,
-        };
-
-        let mut args = Vec::with_capacity(base.len() + 2);
-        let mut iter = base.into_iter();
-        while let Some(arg) = iter.next() {
-            if arg == "--runtime" {
-                let _ = iter.next();
-                continue;
+    fn apply_duration_override(&self, args: &mut Vec<String>, secs: u64) {
+        let mut skip_value = false;
+        args.retain(|arg| {
+            if std::mem::take(&mut skip_value) {
+                return false;
             }
-            if arg.starts_with("--runtime=") {
-                continue;
-            }
-            args.push(arg);
-        }
+            skip_value = arg == "--runtime";
+            !skip_value && !arg.starts_with("--runtime=")
+        });
         if !args.iter().any(|a| a == "--time_based") {
             args.push("--time_based".to_string());
         }
         args.push(format!("--runtime={}", secs));
-
-        Some(args)
     }
 
     fn prepare_runner_dir<'a>(&'a self, dir: &'a Path) -> BoxFuture<'a, Result<()>> {
         Box::pin(ensure_fio_runner(dir))
+    }
+
+    fn post_run_cleanup<'a>(
+        &'a self,
+        work_dir: &'a Path,
+        run_args: &'a [String],
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // `--unlink=1` never runs when fio is killed, which would leave the whole test file
+            // behind, possibly in the directory chosen by the user.
+            let test_dir = run_args
+                .iter()
+                .rev()
+                .find_map(|arg| arg.strip_prefix("--directory="))
+                .map_or(work_dir, Path::new);
+            let _ = tokio::fs::remove_file(test_dir.join(FIO_TEST_FILE)).await;
+        })
     }
 
     fn collect_fallback_output_with_context<'a>(
@@ -195,7 +194,6 @@ pub async fn ensure_fio_runner(runner_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::BenchmarkVersion;
 
     #[test]
     fn parse_fio_scaled_bandwidth_handles_gib_mib_kib() {
@@ -209,28 +207,40 @@ mod tests {
         assert!((score_kib - 0.5).abs() < 0.01);
     }
 
+    #[tokio::test]
+    async fn fio_scratch_file_matches_manifest_and_is_removed_after_run() {
+        let manifest = include_str!("../../../../../benchmarks/fio.toml");
+        let profile: BenchmarkProfile = toml::from_str(manifest).unwrap();
+        let expected = format!("--filename={FIO_TEST_FILE}");
+        assert!(profile.versions.iter().all(|v| v
+            .run_args
+            .as_ref()
+            .is_some_and(|args| args.contains(&expected))));
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join(FIO_TEST_FILE);
+        std::fs::write(&scratch, b"data").unwrap();
+        FioAdapter.post_run_cleanup(dir.path(), &[]).await;
+        assert!(!scratch.exists());
+
+        // A chosen test directory is cleaned instead of the runner directory.
+        std::fs::write(&scratch, b"data").unwrap();
+        let args = [format!("--directory={}", dir.path().display())];
+        FioAdapter
+            .post_run_cleanup(Path::new("/nonexistent"), &args)
+            .await;
+        assert!(!scratch.exists());
+    }
+
     #[test]
     fn fio_adapter_replaces_runtime_on_duration_override() {
-        let profile = BenchmarkProfile {
-            id: "fio".to_string(),
-            name: "FIO".to_string(),
-            versions: vec![BenchmarkVersion {
-                version: "Seq-Read".to_string(),
-                run_args: Some(vec![
-                    "--name=seq_read".to_string(),
-                    "--time_based".to_string(),
-                    "--runtime=15".to_string(),
-                ]),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        let args = FioAdapter
-            .apply_duration_override(&profile, "Seq-Read", None, Some(3))
-            .expect("override should produce args");
-        assert!(args.contains(&"--time_based".to_string()));
-        assert!(args.contains(&"--runtime=3".to_string()));
-        assert!(!args.contains(&"--runtime=15".to_string()));
+        let mut args: Vec<String> = ["--name=x", "--runtime", "9", "--runtime=15", "--unlink=1"]
+            .map(String::from)
+            .to_vec();
+        FioAdapter.apply_duration_override(&mut args, 3);
+        assert_eq!(
+            args,
+            ["--name=x", "--unlink=1", "--time_based", "--runtime=3"]
+        );
     }
 }

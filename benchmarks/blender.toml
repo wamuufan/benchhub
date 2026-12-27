@@ -10,6 +10,51 @@ score_regex = "\"samples_per_minute\"[^\\d]*([\\d\\.]+)"
 score_unit = "samples/min"
 default_version = "4.2 (Stable)"
 
+args_template = ["benchmark", "{scene}", "--blender-version", "{blender_version}", "--device-type", "{device}", "{threads}", "--json"]
+
+[[options]]
+id = "scene"
+label = "Scene"
+help = "A missing scene is downloaded before the first run."
+default = "monster"
+choices = [
+    { value = "monster", label = "Monster" },
+    { value = "junkshop", label = "Junkshop" },
+    { value = "classroom", label = "Classroom" },
+]
+args = ["{value}"]
+
+[[options]]
+id = "device"
+label = "Render device"
+help = "Automatic uses OptiX with the discrete NVIDIA GPU mode and the CPU otherwise."
+default = "AUTO"
+choices = [
+    { value = "AUTO", label = "Automatic" },
+    { value = "CPU" },
+    { value = "OPTIX", label = "NVIDIA OptiX" },
+    { value = "CUDA", label = "NVIDIA CUDA" },
+    { value = "HIP", label = "AMD HIP" },
+    { value = "ONEAPI", label = "Intel oneAPI" },
+]
+args = ["{value}"]
+
+[[options]]
+id = "threads"
+label = "Threads"
+help = "Empty uses every CPU thread."
+kind = "number"
+min = 1
+max = 1024
+args = ["--threads", "{value}"]
+
+[[options]]
+id = "blender_version"
+label = "Blender version"
+kind = "hidden"
+default = "4.2.0"
+args = ["{value}"]
+
 [[versions]]
 version = "4.2 (Stable)"
 download_size = "~200 MB"
@@ -21,6 +66,7 @@ score_unit = "samples/min"
 
 [[versions]]
 version = "4.1 (LTS)"
+option_defaults = { blender_version = "4.1.0" }
 download_size = "~200 MB"
 download_cmd = "wget --progress=bar:force:noscroll -c https://download.blender.org/release/BlenderBenchmark2.0/launcher/benchmark-launcher-cli-3.3.0-linux.tar.gz && tar --no-same-owner --no-same-permissions -xzf benchmark-launcher-cli-3.3.0-linux.tar.gz && rm -f benchmark-launcher-cli-3.3.0-linux.tar.gz && chmod +x benchmark-launcher-cli && ./benchmark-launcher-cli blender download 4.1.0 && ./benchmark-launcher-cli scenes download monster --blender-version 4.1.0"
 run_cmd = "./benchmark-launcher-cli"

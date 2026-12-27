@@ -1,12 +1,13 @@
 //! Per-benchmark customization adapters isolating tool-specific quirks from the core runner.
 //!
-//! Benchmarks with standard TOML definitions (`ffmpeg`, `gravitymark`, `llama-bench`,
+//! Benchmarks with standard TOML definitions (`gravitymark`, `llama-bench`,
 //! `ycruncher`, etc.) use [`StandardAdapter`] with zero special code. Tools that need custom source
 //! compilation, offline shims, runtime flags, executable aliases, upload relays, or result file
 //! fallbacks register a [`BenchmarkAdapter`] implementation here.
 
 pub mod blender;
 pub mod cray;
+pub mod ffmpeg;
 pub mod fio;
 pub mod furmark;
 pub mod geekbench;
@@ -21,6 +22,7 @@ pub use stream::ensure_stream_runner;
 use crate::models::BenchmarkProfile;
 use anyhow::Result;
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -49,16 +51,8 @@ pub trait BenchmarkAdapter: Sync {
     /// Applies required runtime safety flags in place (e.g. FurMark `--no-osi`).
     fn adjust_run_args(&self, _args: &mut Vec<String>) {}
 
-    /// Applies an optional stress/duration override on top of custom or default run arguments.
-    fn apply_duration_override(
-        &self,
-        _profile: &BenchmarkProfile,
-        _version: &str,
-        custom_args: Option<&[String]>,
-        _duration_secs_override: Option<u64>,
-    ) -> Option<Vec<String>> {
-        custom_args.map(|args| args.to_vec())
-    }
+    /// Makes the tool itself stop after `secs` seconds when it supports that.
+    fn apply_duration_override(&self, _args: &mut Vec<String>, _secs: u64) {}
 
     /// Returns candidate executable names when resolving a command from `PATH`.
     fn path_candidates(&self, _profile: &BenchmarkProfile, clean_cmd: &str) -> Vec<String> {
@@ -72,6 +66,16 @@ pub trait BenchmarkAdapter: Sync {
 
     /// Prepares runner binaries, scripts, or caches inside `dir` before process launch.
     fn prepare_runner_dir<'a>(&'a self, _dir: &'a Path) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Applies settings that cannot be passed on the command line (e.g. compile-time macros).
+    /// An error aborts the run, since the result would not reflect the chosen settings.
+    fn prepare_configured_run<'a>(
+        &'a self,
+        _work_dir: &'a Path,
+        _env: &'a BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -115,6 +119,16 @@ pub trait BenchmarkAdapter: Sync {
     ) -> BoxFuture<'a, FallbackResult> {
         self.collect_fallback_output(profile, version, regex)
     }
+
+    /// Removes large temporary artifacts once the benchmark process has ended, including runs that
+    /// were cancelled or timed out.
+    fn post_run_cleanup<'a>(
+        &'a self,
+        _work_dir: &'a Path,
+        _run_args: &'a [String],
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Default no-op adapter for standard TOML-driven benchmarks.
@@ -138,6 +152,7 @@ static FURMARK: furmark::FurmarkAdapter = furmark::FurmarkAdapter;
 static BLENDER: blender::BlenderAdapter = blender::BlenderAdapter;
 static CRAY: cray::CrayAdapter = cray::CrayAdapter;
 static STREAM: stream::StreamAdapter = stream::StreamAdapter;
+static FFMPEG: ffmpeg::FfmpegAdapter = ffmpeg::FfmpegAdapter;
 static FIO: fio::FioAdapter = fio::FioAdapter;
 static UNIGINE: unigine::UnigineAdapter = unigine::UnigineAdapter;
 static GEEKBENCH: geekbench::GeekbenchAdapter = geekbench::GeekbenchAdapter;
@@ -167,6 +182,8 @@ pub fn adapter_for_run(
         &CRAY
     } else if id.contains("stream") {
         &STREAM
+    } else if id.contains("ffmpeg") {
+        &FFMPEG
     } else if id.contains("fio") {
         &FIO
     } else if id.contains("unigine")
@@ -189,19 +206,16 @@ pub fn ensure_profile_runtime_args(profile_id: &str, args: &mut Vec<String>) {
     adapter_for(profile_id, "").adjust_run_args(args);
 }
 
-/// Computes effective argument overrides when a stress test duration is supplied.
+/// Limits the run time through the tool's own arguments when a duration above zero is requested.
 pub fn apply_duration_override(
     profile: &BenchmarkProfile,
     version: &str,
-    custom_args: Option<&[String]>,
+    args: &mut Vec<String>,
     duration_secs_override: Option<u64>,
-) -> Option<Vec<String>> {
-    adapter_for_run(&profile.id, &profile.name, version).apply_duration_override(
-        profile,
-        version,
-        custom_args,
-        duration_secs_override,
-    )
+) {
+    if let Some(secs) = duration_secs_override.filter(|&secs| secs > 0) {
+        adapter_for_run(&profile.id, &profile.name, version).apply_duration_override(args, secs);
+    }
 }
 
 pub(super) async fn compile_c_source(runner_dir: &Path, args: &[&str]) {
@@ -237,13 +251,19 @@ mod tests {
         ensure_profile_runtime_args(&profile.id, &mut args);
         assert_eq!(args.iter().filter(|a| *a == "--no-osi").count(), 1);
 
-        let stress = apply_duration_override(&profile, "", None, Some(300)).unwrap();
+        let mut stress = profile.run_args.clone();
+        apply_duration_override(&profile, "", &mut stress, Some(300));
         assert_eq!(stress, vec!["--demo", "furmark-gl", "--max-time", "300"]);
 
         // Existing --max-time is preserved
-        let custom = vec!["--max-time".to_string(), "60".to_string()];
-        let kept = apply_duration_override(&profile, "", Some(&custom), Some(300)).unwrap();
+        let mut kept = vec!["--max-time".to_string(), "60".to_string()];
+        apply_duration_override(&profile, "", &mut kept, Some(300));
         assert_eq!(kept, vec!["--max-time", "60"]);
+
+        // Zero means "until stopped"
+        let mut endless = profile.run_args.clone();
+        apply_duration_override(&profile, "", &mut endless, Some(0));
+        assert_eq!(endless, profile.run_args);
     }
 
     #[test]
@@ -255,14 +275,8 @@ mod tests {
             let profile = sample_profile(id, name, args_in.clone());
             let mut args = profile.run_args.clone();
             ensure_profile_runtime_args(&profile.id, &mut args);
+            apply_duration_override(&profile, "", &mut args, Some(300));
             assert_eq!(args, args_in);
-
-            assert_eq!(apply_duration_override(&profile, "", None, Some(300)), None);
-            let custom = vec!["--gpu".to_string()];
-            assert_eq!(
-                apply_duration_override(&profile, "", Some(&custom), Some(300)),
-                Some(vec!["--gpu".to_string()])
-            );
         }
     }
 

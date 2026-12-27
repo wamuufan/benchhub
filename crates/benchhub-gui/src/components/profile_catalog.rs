@@ -10,17 +10,17 @@ use super::{
     apply_gpu_mode_change, build_queue_item, default_versions_map, dispatch_clear_queue,
     dispatch_queue_update, dispatch_run_queue, is_escape_shortcut, is_profile_version_installed,
     is_select_all_shortcut, remove_ids_from_queue, should_ignore_shortcut,
-    sync_queued_item_version, toggle_queue_selection, LocalizedSelect, SelectAllButton,
-    SelectOption,
+    sync_queued_item_version, toggle_queue_selection, ConfigTarget, LocalizedSelect,
+    SelectAllButton, SelectOption,
 };
 use crate::i18n::{
     bench_desc, bench_name, t, translate_category, translate_gpu_mode_enum, translate_score_unit,
     translate_stress_version, Language,
 };
 use crate::tauri_bridge;
-use benchhub_types::{ActiveTaskInfo, BenchmarkProfile, GpuMode, QueueItem};
+use benchhub_types::{ActiveTaskInfo, BenchmarkConfig, BenchmarkProfile, GpuMode, QueueItem};
 use leptos::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Identifies which profile catalog view mode is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,7 +363,8 @@ fn ProfileCard(
     on_run_click: Callback<String>,
     on_install_click: Callback<String>,
     on_uninstall_click: Callback<String>,
-    on_custom_args_click: Callback<String>,
+    on_config_click: Callback<String>,
+    benchmark_configs: RwSignal<BTreeMap<String, BenchmarkConfig>>,
 ) -> impl IntoView {
     let id = profile.id.clone();
     let card_id = StoredValue::new(id.clone());
@@ -400,6 +401,16 @@ fn ProfileCard(
         queue_items.with(|q| q.iter().any(|item| item.id == cur_id))
     });
 
+    let profile = StoredValue::new(profile);
+    let is_customized = Memo::new(move |_| {
+        let key = profile.with_value(|p| {
+            selected_versions.with(|versions| {
+                p.config_key(versions.get(&p.id).map(String::as_str).unwrap_or_default())
+            })
+        });
+        benchmark_configs.with(|configs| configs.contains_key(&key))
+    });
+
     view! {
         <div
             class="catalog-card"
@@ -430,6 +441,9 @@ fn ProfileCard(
                                 view! { <span></span> }.into_any()
                             }
                         }}
+                        {move || is_customized.get().then(|| view! {
+                            <span class="badge badge-warning">{t(lang.get(), "cfg_badge")}</span>
+                        })}
                         <span class="badge badge-info">
                             {move || {
                                 let l = lang.get();
@@ -571,7 +585,7 @@ fn ProfileCard(
                         class="btn btn-secondary btn-sm"
                         on:click=move |ev| {
                             ev.stop_propagation();
-                            on_custom_args_click.run(card_id.get_value());
+                            on_config_click.run(card_id.get_value());
                         }
                         title=move || t(lang.get(), "custom_config_btn")
                     >
@@ -593,8 +607,8 @@ pub fn ProfileCatalogTab(
     active_run: RwSignal<Option<ActiveTaskInfo>>,
     status_toast: RwSignal<Option<(String, bool)>>,
     show_eula_modal: RwSignal<Option<(String, String)>>,
-    show_custom_args_modal: RwSignal<Option<(String, String, String)>>,
-    custom_args_map: RwSignal<HashMap<String, String>>,
+    show_config_modal: RwSignal<Option<ConfigTarget>>,
+    benchmark_configs: RwSignal<BTreeMap<String, BenchmarkConfig>>,
     installed_map: RwSignal<HashMap<String, bool>>,
     installed_versions_map: RwSignal<HashMap<String, bool>>,
     queue_items: RwSignal<Vec<QueueItem>>,
@@ -701,18 +715,17 @@ pub fn ProfileCatalogTab(
         });
     });
 
-    let on_custom_args_click = Callback::new(move |bench_id: String| {
-        let ver = selected_versions
+    let on_config_click = Callback::new(move |bench_id: String| {
+        let version = selected_versions
             .get_untracked()
             .get(&bench_id)
             .cloned()
             .unwrap_or_default();
-        let existing = custom_args_map
-            .get_untracked()
-            .get(&bench_id)
-            .cloned()
-            .unwrap_or_default();
-        show_custom_args_modal.set(Some((bench_id, ver, existing)));
+        let profile =
+            profiles.with_untracked(|list| list.iter().find(|p| p.id == bench_id).cloned());
+        if let Some(profile) = profile {
+            show_config_modal.set(Some(ConfigTarget { profile, version }));
+        }
     });
 
     let on_toggle_card_selection = Callback::new(move |bench_id: String| {
@@ -737,12 +750,10 @@ pub fn ProfileCatalogTab(
         }
 
         let gpu = selected_gpu_mode.get_untracked();
-        let custom_args = custom_args_map.get_untracked();
         updated.push(build_queue_item(
             bench_id,
             &versions,
             gpu,
-            &custom_args,
             duration_override(),
         ));
         apply_queue_update(updated);
@@ -792,13 +803,11 @@ pub fn ProfileCatalogTab(
 
         let mut updated = queue_items.get_untracked();
         let gpu = selected_gpu_mode.get_untracked();
-        let custom_args = custom_args_map.get_untracked();
         toggle_queue_selection(
             &mut updated,
             &visible_installed,
             &versions,
             gpu,
-            &custom_args,
             duration_override(),
         );
         apply_queue_update(updated);
@@ -813,19 +822,12 @@ pub fn ProfileCatalogTab(
             .cloned()
             .unwrap_or_default();
         let gpu = selected_gpu_mode.get_untracked();
-        let custom_args = custom_args_map
-            .get_untracked()
-            .get(&bench_id)
-            .cloned()
-            .filter(|s| !s.trim().is_empty());
         let duration = duration_override();
 
         active_tab.set(AppTab::Monitor);
 
         leptos::task::spawn_local(async move {
-            if let Err(err) =
-                tauri_bridge::run_benchmark(&bench_id, &ver, gpu, custom_args, duration).await
-            {
+            if let Err(err) = tauri_bridge::run_benchmark(&bench_id, &ver, gpu, duration).await {
                 status_toast.set(Some((err, true)));
             }
         });
@@ -846,7 +848,7 @@ pub fn ProfileCatalogTab(
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
         if active_tab.get_untracked() != spec.tab
             || show_eula_modal.get_untracked().is_some()
-            || show_custom_args_modal.get_untracked().is_some()
+            || show_config_modal.with_untracked(|target| target.is_some())
             || should_ignore_shortcut(&ev)
         {
             return;
@@ -939,7 +941,8 @@ pub fn ProfileCatalogTab(
                                         on_run_click=on_run_click
                                         on_install_click=on_install_click
                                         on_uninstall_click=on_uninstall_click
-                                        on_custom_args_click=on_custom_args_click
+                                        on_config_click=on_config_click
+                                        benchmark_configs=benchmark_configs
                                     />
                                 }
                             })
@@ -1022,23 +1025,14 @@ mod tests {
     }
 
     #[test]
-    fn test_build_queue_item_uses_selected_version_and_trims_empty_args() {
+    fn test_build_queue_item_uses_selected_version() {
         let mut versions = HashMap::new();
         versions.insert("7zip".to_string(), "24.08".to_string());
-        let mut args = HashMap::new();
-        args.insert("7zip".to_string(), "   ".to_string());
 
-        let item = build_queue_item(
-            "7zip".to_string(),
-            &versions,
-            GpuMode::NvidiaDgpu,
-            &args,
-            None,
-        );
+        let item = build_queue_item("7zip".to_string(), &versions, GpuMode::NvidiaDgpu, None);
         assert_eq!(item.id, "7zip");
         assert_eq!(item.version, "24.08");
         assert_eq!(item.gpu_mode, GpuMode::NvidiaDgpu);
-        assert_eq!(item.custom_args, None);
     }
 
     #[test]
@@ -1048,14 +1042,12 @@ mod tests {
                 id: "7zip".to_string(),
                 version: "24.08".to_string(),
                 gpu_mode: GpuMode::Auto,
-                custom_args: None,
                 duration_secs_override: None,
             },
             QueueItem {
                 id: "furmark".to_string(),
                 version: "vulkan".to_string(),
                 gpu_mode: GpuMode::NvidiaDgpu,
-                custom_args: None,
                 duration_secs_override: Some(900),
             },
         ];
@@ -1079,13 +1071,11 @@ mod tests {
     fn test_build_stress_queue_item_preserves_duration_override() {
         let mut versions = HashMap::new();
         versions.insert("furmark".to_string(), "vulkan".to_string());
-        let args = HashMap::new();
 
         let timed = build_queue_item(
             "furmark".to_string(),
             &versions,
             GpuMode::NvidiaDgpu,
-            &args,
             parse_duration_override("60"),
         );
         assert_eq!(timed.duration_secs_override, Some(60));
@@ -1094,7 +1084,6 @@ mod tests {
             "furmark".to_string(),
             &versions,
             GpuMode::NvidiaDgpu,
-            &args,
             parse_duration_override("0"),
         );
         assert_eq!(continuous.duration_secs_override, Some(0));

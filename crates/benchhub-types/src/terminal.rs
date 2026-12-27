@@ -124,6 +124,14 @@ pub fn shorten_long_urls(input: &str) -> String {
 /// - Strips ANSI color and cursor escape sequences.
 /// - Shortens oversized signed URL query parameters.
 pub fn clean_terminal_chunk(text: &str) -> String {
+    // Most benchmark output is plain text; skip the rewriting passes when nothing can match.
+    let needs_rewrite = text.bytes().any(|b| b == b'\t' || b == 0x1B)
+        || text.contains("\r\n")
+        || text.contains("://");
+    if !needs_rewrite {
+        return text.to_string();
+    }
+
     let without_tabs = text.replace('\t', "    ");
     let normalized_crlf = without_tabs.replace("\r\n", "\n");
     let stripped = strip_ansi_sequences(&normalized_crlf);
@@ -203,12 +211,11 @@ impl TerminalRingBuffer {
         if text.is_empty() {
             return;
         }
+        self.push_cleaned(&clean_terminal_chunk(text));
+    }
 
-        let cleaned = clean_terminal_chunk(text);
-        if cleaned.is_empty() {
-            return;
-        }
-
+    /// Appends text already sanitized by [`clean_terminal_chunk`] without cleaning it again.
+    pub fn push_cleaned(&mut self, cleaned: &str) {
         let bytes = cleaned.as_bytes();
         let mut seg_start = 0usize;
 

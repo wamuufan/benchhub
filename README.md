@@ -25,10 +25,40 @@ BenchHub is built on a clean dual-binary architecture communicating over a local
 ```
 
 - **`benchhubd` (`crates/benchhub-daemon` + `crates/benchhub-core`)**:
-  A lightweight, headless background orchestrator daemon. It manages benchmark profile definitions, tool downloads/installations, process-group lifecycles, thermal pre-conditioning routines, real-time multi-source telemetry sampling (`NVML`, `hwmon`, `RAPL`, `DRM`), SQLite benchmark run history, and report generation (CSV / PNG) over an authenticated local Unix domain socket.
+  A lightweight, headless background orchestrator daemon. It manages benchmark profile definitions, tool downloads/installations, process-group lifecycles, thermal pre-conditioning routines, real-time multi-source telemetry sampling (`NVML`, `hwmon`, `RAPL`, `DRM`), SQLite benchmark run history, and report generation (CSV / PNG) over an authenticated local Unix domain socket. Hardware sensors are only polled during benchmark runs and while the Monitor tab is open, and a suspended NVIDIA dGPU is never woken up just to be measured.
 
 - **`benchhub-desktop` (`crates/benchhub-gui` + `src-tauri`)**:
   A thin, responsive desktop application frontend powered by Tauri v2 and Leptos 0.8 (Client-Side Rendering via WebAssembly). It features full bilingual localization (`en` / `tr`), dynamic Linux desktop theme synchronization (KDE Plasma Breeze and GNOME/GTK Libadwaita palettes), real-time telemetry charts, queue management, and comparative history analysis.
+
+## Benchmark Settings
+
+Every benchmark card has a **Test Settings** dialog with the options of that tool (threads, resolution, codec, block size, API and so on), a field for additional arguments and a preview of the resulting command. Settings are stored per benchmark version, also apply to queued runs, and are recorded with the result in the history, because scores obtained with different settings are not comparable.
+
+The dialog is generated from the manifests in `benchmarks/*.toml`:
+
+```toml
+run_args = ["-s", "1920x1080"]
+args_template = ["-s", "{resolution}", "{threads}", "{extra}"]
+
+[[options]]
+id = "resolution"
+label = "Resolution"
+kind = "resolution" # select, number, toggle, resolution, directory or hidden
+default = "1920x1080"
+
+[[options]]
+id = "threads"
+label = "Threads"
+kind = "number"
+min = 1
+args = ["-t", "{value}"] # omitted while the value is empty
+
+[[versions]]
+version = "4K"
+option_defaults = { resolution = "3840x2160" }
+```
+
+With default settings the template must expand to exactly `run_args`; the tests check this for every version. All available fields are documented in `crates/benchhub-types/src/options.rs`, and Turkish texts belong in `crates/benchhub-gui/src/option_i18n.rs`.
 
 ## Legal & Licensing
 
